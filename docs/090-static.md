@@ -3,9 +3,9 @@
 ## Что раздаётся
 
 1. **Фронты** — web, mobile, desktop. Независимы, разных релизных циклов, общих
-   зависимостей нет (решение D7 в [00-decisions.md](00-decisions.md)).
+   зависимостей нет (решение D7 в [010-decisions.md](010-decisions.md)).
 2. **Артефакты политики** — `role-permit.vNNN.json`, `latest`, `version`, подписи
-   ([12-policy.md](12-policy.md)).
+   ([060-policy.md](060-policy.md)).
 
 ## Как
 
@@ -42,4 +42,4 @@ artifacts.example  → /srv/artifacts   (immutable, ETag, CORS для серви
 Артефакты политики подписаны Ed25519, сервис проверяет подпись перед
 применением. Статика — недоверенный транспорт.
 
-См. [10-gateway.md](10-gateway.md), [12-policy.md](12-policy.md).
+См. [040-gateway.md](040-gateway.md), [060-policy.md](060-policy.md).

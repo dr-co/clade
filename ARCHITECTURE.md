@@ -9,5 +9,5 @@
 Микросервисы, identity отдельным сервисом на better-auth, права — версионированным
 артефактом политики, интеграционные тесты на compose с параллельным прогоном.
 
-Решения с обоснованиями: [docs/00-decisions.md](docs/00-decisions.md).
-Не решено: [docs/90-open-questions.md](docs/90-open-questions.md).
+Решения с обоснованиями: [docs/010-decisions.md](docs/010-decisions.md).
+Не решено: [docs/190-open-questions.md](docs/190-open-questions.md).

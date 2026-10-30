@@ -34,8 +34,9 @@ mailpit        (только тестовый профиль)
 prometheus/grafana (опционально)
 ```
 
-Профили compose: `prod`-подобный, `test` (добавляет mailpit, seed API, тестовый
-OAuth-провайдер, повышенные лимиты) — см. [20-testing.md](20-testing.md).
+Профили compose: `prod`-подобный и `test`, который добавляет mailpit, тестовую
+политику с `test.*` пермитами, тестовый OAuth-провайдер, `ALLOW_FAULT_INJECTION=1`
+и повышенные лимиты — см. [110-testing.md](110-testing.md).
 
 ## Бэкапы
 
@@ -62,4 +63,4 @@ OAuth-провайдер, повышенные лимиты) — см. [20-testi
 
 Ни один из них не попадает в образ и в git.
 
-См. [02-services.md](02-services.md), [20-testing.md](20-testing.md).
+См. [030-services.md](030-services.md), [110-testing.md](110-testing.md).
