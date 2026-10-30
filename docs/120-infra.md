@@ -28,15 +28,15 @@ static-artifacts
 identity       + postgres-identity
 policy-publish + postgres-policy
 api            + postgres-api
-worker
 minio
-mailpit        (только тестовый профиль)
 prometheus/grafana (опционально)
 ```
 
-Профили compose: `prod`-подобный и `test`, который добавляет mailpit, тестовую
-политику с `test.*` пермитами, тестовый OAuth-провайдер, `ALLOW_FAULT_INJECTION=1`
-и повышенные лимиты — см. [110-testing.md](110-testing.md).
+`worker` и `mailpit` появятся вместе с отправкой писем (D15), сейчас их нет.
+
+Профили compose: `prod`-подобный и `test`, который добавляет тестовую политику с
+`test.*` пермитами, `ALLOW_FAULT_INJECTION=1` и повышенные лимиты — см.
+[110-testing.md](110-testing.md).
 
 ## Бэкапы
 
