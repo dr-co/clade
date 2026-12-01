@@ -1,0 +1,8 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "greetingPrefix": { "type": "string", "default": "Привет" },
+    "punctuation": { "type": "string", "default": "!" }
+  }
+}

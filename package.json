@@ -4,14 +4,13 @@
   "private": true,
   "type": "module",
   "workspaces": [
-    "packages/*",
+    "tools/*",
     "services/*"
   ],
   "engines": {
     "node": ">=22.0.0"
   },
   "scripts": {
-    "test": "node --test services/*/test/*.test.js",
-    "start:tickets": "node services/tickets/src/main.js"
+    "test": "node --test services/*/test/*.test.js tools/*/test/*.test.js"
   }
 }

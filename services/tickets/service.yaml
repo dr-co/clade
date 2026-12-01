@@ -1,0 +1,6 @@
+type: plugin
+depends: []
+sideservices: []
+config:
+  greetingPrefix: Привет
+  punctuation: "!"

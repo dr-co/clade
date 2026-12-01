@@ -2,15 +2,25 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
-import { buildApp } from "@prion/service-runtime";
-import { plugin } from "../src/plugin.js";
+import { fileURLToPath } from "node:url";
+import { buildApp, serve } from "clade-cli";
+
+const servicesDir = fileURLToPath(new URL("../..", import.meta.url));
+
+const emptyPlugin = {
+  name: "empty",
+  spec: { openapi: "3.1.0", paths: {} },
+  mount: "/empty",
+  configSchema: { type: "object" },
+  needs: [],
+  handlers: {},
+};
 
 let app;
 let baseUrl;
 
 before(async () => {
-  app = buildApp({ plugins: [plugin], env: "test" });
-  await app.listen(0, "127.0.0.1");
+  app = await serve({ names: ["tickets"], servicesDir, port: 0, host: "127.0.0.1", env: "test" });
   baseUrl = `http://127.0.0.1:${app.address().port}`;
 });
 
@@ -135,8 +145,7 @@ test("500: ответ хендлера не соответствует спек�
 });
 
 test("production: ошибка без stack и details", async () => {
-  const a = buildApp({ plugins: [plugin], env: "production" });
-  await a.listen(0, "127.0.0.1");
+  const a = await serve({ names: ["tickets"], servicesDir, port: 0, host: "127.0.0.1", env: "production" });
   try {
     const res = await post(`http://127.0.0.1:${a.address().port}`, "/tickets/echo", {});
     assert.equal(res.status, 400);
@@ -150,8 +159,7 @@ test("production: ошибка без stack и details", async () => {
 });
 
 test("env по умолчанию production (без stack/details)", async () => {
-  const a = buildApp({ plugins: [plugin] });
-  await a.listen(0, "127.0.0.1");
+  const a = await serve({ names: ["tickets"], servicesDir, port: 0, host: "127.0.0.1" });
   try {
     const res = await post(`http://127.0.0.1:${a.address().port}`, "/tickets/echo", {});
     assert.equal(res.status, 400);
@@ -164,8 +172,7 @@ test("env по умолчанию production (без stack/details)", async () =
 });
 
 test("413: Content-Length больше лимита", async () => {
-  const a = buildApp({ plugins: [plugin], env: "test", maxBodySize: 1024 });
-  await a.listen(0, "127.0.0.1");
+  const a = await serve({ names: ["tickets"], servicesDir, port: 0, host: "127.0.0.1", env: "test", maxBodySize: 1024 });
   try {
     const res = await post(`http://127.0.0.1:${a.address().port}`, "/tickets/echo", {
       count: 1,
@@ -180,8 +187,7 @@ test("413: Content-Length больше лимита", async () => {
 });
 
 test("413: фактический размер больше лимита (chunked)", async () => {
-  const a = buildApp({ plugins: [plugin], env: "test", maxBodySize: 32 });
-  await a.listen(0, "127.0.0.1");
+  const a = await serve({ names: ["tickets"], servicesDir, port: 0, host: "127.0.0.1", env: "test", maxBodySize: 32 });
   try {
     const result = await rawRequest({
       port: a.address().port,
@@ -233,21 +239,60 @@ test("buildApp падает при коллизии маршрутов", () => {
 });
 
 test("configSchema: кастомный конфиг доходит до хендлера", async () => {
-  const custom = { ...plugin, config: { greetingPrefix: "Hi", punctuation: "?" } };
-  const a = buildApp({ plugins: [custom], env: "test" });
+  const p = {
+    name: "cfg",
+    spec: {
+      openapi: "3.1.0",
+      paths: {
+        "/x": {
+          post: {
+            operationId: "x",
+            requestBody: { content: { "application/json": { schema: { type: "object", properties: {} } } } },
+            responses: {
+              "200": {
+                content: { "application/json": { schema: { type: "object", required: ["g"], properties: { g: { type: "string" } } } } },
+              },
+            },
+          },
+        },
+      },
+    },
+    mount: "/cfg",
+    configSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        greetingPrefix: { type: "string", default: "Привет" },
+        punctuation: { type: "string", default: "!" },
+      },
+    },
+    config: { greetingPrefix: "Hi", punctuation: "?" },
+    needs: [],
+    handlers: { x: (ctx) => ({ g: `${ctx.config.greetingPrefix}${ctx.config.punctuation}` }) },
+  };
+
+  const a = buildApp({ plugins: [p], env: "test" });
   await a.listen(0, "127.0.0.1");
   try {
-    const res = await post(`http://127.0.0.1:${a.address().port}`, "/tickets/echo", { count: 1 });
+    const res = await post(`http://127.0.0.1:${a.address().port}`, "/cfg/x", {});
     assert.equal(res.status, 200);
-    assert.deepEqual(await res.json(), { greeting: "Hi, мир?" });
+    assert.deepEqual(await res.json(), { g: "Hi?" });
   } finally {
     await a.close();
   }
 });
 
 test("configSchema: невалидный конфиг → buildApp падает", () => {
-  const bad = { ...plugin, config: { greetingPrefix: 123 } };
-  assert.throws(() => buildApp({ plugins: [bad] }), /config for plugin "tickets" is invalid/);
+  const bad = {
+    name: "cfg",
+    spec: { openapi: "3.1.0", paths: {} },
+    mount: "/cfg",
+    configSchema: { type: "object", additionalProperties: false, properties: { greetingPrefix: { type: "string" } } },
+    config: { greetingPrefix: 123 },
+    needs: [],
+    handlers: {},
+  };
+  assert.throws(() => buildApp({ plugins: [bad] }), /config for plugin "cfg" is invalid/);
 });
 
 test("error-ответ валидируется против объявленной схемы ($ref)", async () => {
@@ -351,19 +396,19 @@ test("500: хендлер вернул код, которого нет в спе
 });
 
 test("таймауты сервера берутся из конфига", () => {
-  const a = buildApp({ plugins: [plugin], requestTimeout: 120_000, headersTimeout: 30_000, keepAliveTimeout: 1_000 });
+  const a = buildApp({ plugins: [emptyPlugin], requestTimeout: 120_000, headersTimeout: 30_000, keepAliveTimeout: 1_000 });
   assert.equal(a.server.requestTimeout, 120_000);
   assert.equal(a.server.headersTimeout, 30_000);
   assert.equal(a.server.keepAliveTimeout, 1_000);
 
-  const b = buildApp({ plugins: [plugin] });
+  const b = buildApp({ plugins: [emptyPlugin] });
   assert.equal(b.server.requestTimeout, 300_000);
   assert.equal(b.server.headersTimeout, 60_000);
   assert.equal(b.server.keepAliveTimeout, 5_000);
 });
 
 test("graceful shutdown: close останавливает сервер", async () => {
-  const a = buildApp({ plugins: [plugin], env: "test" });
+  const a = buildApp({ plugins: [emptyPlugin], env: "test" });
   await a.listen(0, "127.0.0.1");
   const url = `http://127.0.0.1:${a.address().port}`;
   assert.equal((await fetch(`${url}/healthz`)).status, 200);
@@ -373,7 +418,7 @@ test("graceful shutdown: close останавливает сервер", async (
 });
 
 test("graceful shutdown: закрывает idle keep-alive соединение", async () => {
-  const a = buildApp({ plugins: [plugin], env: "test" });
+  const a = buildApp({ plugins: [emptyPlugin], env: "test" });
   await a.listen(0, "127.0.0.1");
   const { port } = a.address();
   const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
@@ -390,6 +435,117 @@ test("graceful shutdown: закрывает idle keep-alive соединение
   await a.close({ timeout: 1_000 });
   assert.equal(a.address(), null);
   agent.destroy();
+});
+
+test("idleTimeout: молчащий сокет уничтожается", async () => {
+  const a = buildApp({ plugins: [emptyPlugin], env: "test", idleTimeout: 150 });
+  await a.listen(0, "127.0.0.1");
+  try {
+    const { port } = a.address();
+    const closed = await new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), 1500);
+      const sock = net.connect(port, "127.0.0.1");
+      const done = (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      };
+      sock.on("connect", () => {});
+      sock.on("close", () => done(true));
+      sock.on("error", () => done(true));
+    });
+    assert.equal(closed, true, "молчащий сокет должен быть уничтожен по idleTimeout");
+  } finally {
+    await a.close();
+  }
+});
+
+test("413: соединение закрывается, не остаётся полуоткрытым", async () => {
+  const a = await serve({ names: ["tickets"], servicesDir, port: 0, host: "127.0.0.1", env: "test", maxBodySize: 16 });
+  try {
+    const { port } = a.address();
+    const result = await new Promise((resolve) => {
+      const sock = net.connect(port, "127.0.0.1");
+      let buf = "";
+      const timer = setTimeout(() => resolve({ closed: false, buf }), 1500);
+      const done = (closed) => {
+        clearTimeout(timer);
+        resolve({ closed, buf });
+      };
+      sock.on("connect", () => {
+        sock.write(
+          "POST /tickets/echo HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n" +
+            "y".repeat(100),
+        );
+      });
+      sock.on("data", (d) => (buf += d.toString()));
+      sock.on("close", () => done(true));
+      sock.on("error", () => done(true));
+    });
+    assert.ok(result.buf.includes("413"), "ожидали ответ 413");
+    assert.equal(result.closed, true, "сокет должен закрыться после 413");
+  } finally {
+    await a.close();
+  }
+});
+
+test("headersTimeout клампится к requestTimeout с предупреждением", () => {
+  const logs = [];
+  const a = buildApp({
+    plugins: [emptyPlugin],
+    logger: (level, msg) => logs.push([level, msg]),
+    requestTimeout: 10_000,
+    headersTimeout: 30_000,
+  });
+  assert.equal(a.server.headersTimeout, 10_000);
+  assert.ok(logs.some(([level]) => level === "warn"));
+});
+
+test("500: 204 с телом → BODY_NOT_ALLOWED", async () => {
+  const p = {
+    name: "body204",
+    spec: {
+      openapi: "3.1.0",
+      paths: { "/x": { post: { operationId: "x", responses: { "204": { description: "no content" } } } } },
+    },
+    mount: "/body204",
+    configSchema: { type: "object" },
+    needs: [],
+    handlers: { x: () => ({ status: 204, body: { x: 1 } }) },
+  };
+  const a = buildApp({ plugins: [p], env: "test" });
+  await a.listen(0, "127.0.0.1");
+  try {
+    const res = await fetch(`http://127.0.0.1:${a.address().port}/body204/x`, { method: "POST" });
+    assert.equal(res.status, 500);
+    const body = await res.json();
+    assert.equal(body.error.code, "BODY_NOT_ALLOWED");
+  } finally {
+    await a.close();
+  }
+});
+
+test("validatePluginConfig не мутирует plugin.config", () => {
+  const p = {
+    name: "cfg",
+    spec: { openapi: "3.1.0", paths: {} },
+    mount: "/cfg",
+    configSchema: { type: "object", properties: { a: { type: "string", default: "x" } } },
+    config: {},
+    needs: [],
+    handlers: {},
+  };
+  buildApp({ plugins: [p] });
+  assert.deepEqual(p.config, {});
+});
+
+test("Content-Type: application/json-patch+json принимается", async () => {
+  const res = await fetch(`${baseUrl}/tickets/echo`, {
+    method: "POST",
+    headers: { "content-type": "application/json-patch+json" },
+    body: JSON.stringify({ count: 1 }),
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { greeting: "Привет, мир!" });
 });
 
 function makeCodesPlugin() {
@@ -438,107 +594,3 @@ function makeCodesPlugin() {
     },
   };
 }
-
-test("idleTimeout: молчащий сокет уничтожается", async () => {
-  const a = buildApp({ plugins: [plugin], env: "test", idleTimeout: 150 });
-  await a.listen(0, "127.0.0.1");
-  try {
-    const { port } = a.address();
-    const closed = await new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(false), 1500);
-      const sock = net.connect(port, "127.0.0.1");
-      const done = (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      };
-      sock.on("connect", () => {});
-      sock.on("close", () => done(true));
-      sock.on("error", () => done(true));
-    });
-    assert.equal(closed, true, "молчащий сокет должен быть уничтожен по idleTimeout");
-  } finally {
-    await a.close();
-  }
-});
-
-test("413: соединение закрывается, не остаётся полуоткрытым", async () => {
-  const a = buildApp({ plugins: [plugin], env: "test", maxBodySize: 16 });
-  await a.listen(0, "127.0.0.1");
-  try {
-    const { port } = a.address();
-    const result = await new Promise((resolve) => {
-      const sock = net.connect(port, "127.0.0.1");
-      let buf = "";
-      const timer = setTimeout(() => resolve({ closed: false, buf }), 1500);
-      const done = (closed) => {
-        clearTimeout(timer);
-        resolve({ closed, buf });
-      };
-      sock.on("connect", () => {
-        sock.write(
-          "POST /tickets/echo HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n" +
-            "y".repeat(100),
-        );
-      });
-      sock.on("data", (d) => (buf += d.toString()));
-      sock.on("close", () => done(true));
-      sock.on("error", () => done(true));
-    });
-    assert.ok(result.buf.includes("413"), "ожидали ответ 413");
-    assert.equal(result.closed, true, "сокет должен закрыться после 413");
-  } finally {
-    await a.close();
-  }
-});
-
-test("headersTimeout клампится к requestTimeout с предупреждением", () => {
-  const logs = [];
-  const a = buildApp({
-    plugins: [plugin],
-    logger: (level, msg) => logs.push([level, msg]),
-    requestTimeout: 10_000,
-    headersTimeout: 30_000,
-  });
-  assert.equal(a.server.headersTimeout, 10_000);
-  assert.ok(logs.some(([level]) => level === "warn"));
-});
-
-test("500: 204 с телом → BODY_NOT_ALLOWED", async () => {
-  const p = {
-    name: "body204",
-    spec: {
-      openapi: "3.1.0",
-      paths: { "/x": { post: { operationId: "x", responses: { "204": { description: "no content" } } } } },
-    },
-    mount: "/body204",
-    configSchema: { type: "object" },
-    needs: [],
-    handlers: { x: () => ({ status: 204, body: { x: 1 } }) },
-  };
-  const a = buildApp({ plugins: [p], env: "test" });
-  await a.listen(0, "127.0.0.1");
-  try {
-    const res = await fetch(`http://127.0.0.1:${a.address().port}/body204/x`, { method: "POST" });
-    assert.equal(res.status, 500);
-    const body = await res.json();
-    assert.equal(body.error.code, "BODY_NOT_ALLOWED");
-  } finally {
-    await a.close();
-  }
-});
-
-test("validatePluginConfig не мутирует plugin.config", () => {
-  const p = { ...plugin, config: {} };
-  buildApp({ plugins: [p] });
-  assert.deepEqual(p.config, {});
-});
-
-test("Content-Type: application/json-patch+json принимается", async () => {
-  const res = await fetch(`${baseUrl}/tickets/echo`, {
-    method: "POST",
-    headers: { "content-type": "application/json-patch+json" },
-    body: JSON.stringify({ count: 1 }),
-  });
-  assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { greeting: "Привет, мир!" });
-});
