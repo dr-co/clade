@@ -16,14 +16,28 @@ export function buildApp(config) {
   const plugins = config.plugins ?? [];
   const maxBodySize = config.maxBodySize ?? 1024 * 1024;
   const requestTimeout = config.requestTimeout ?? 300_000;
-  const headersTimeout = config.headersTimeout ?? 60_000;
   const keepAliveTimeout = config.keepAliveTimeout ?? 5_000;
   const gracefulShutdownTimeout = config.gracefulShutdownTimeout ?? 10_000;
+  const idleTimeout = config.idleTimeout ?? 30_000;
+
+  // Node throws ERR_OUT_OF_RANGE if headersTimeout > requestTimeout; clamp with a
+  // readable message instead of leaking the internals to the operator.
+  let headersTimeout = config.headersTimeout ?? 60_000;
+  if (headersTimeout > requestTimeout) {
+    logger(
+      "warn",
+      `headersTimeout (${headersTimeout}) exceeds requestTimeout (${requestTimeout}); clamping headersTimeout to requestTimeout`,
+    );
+    headersTimeout = requestTimeout;
+  }
 
   assertNeedsSatisfied(plugins);
-  for (const plugin of plugins) validatePluginConfig(plugin);
+
+  const pluginConfigs = new Map();
+  for (const plugin of plugins) pluginConfigs.set(plugin, validatePluginConfig(plugin));
 
   const routes = buildRoutes(plugins);
+  for (const route of routes) route.config = pluginConfigs.get(route.plugin);
   assertNoRouteCollisions(routes);
   const validators = buildValidators(routes);
 
@@ -33,6 +47,12 @@ export function buildApp(config) {
     { requestTimeout, headersTimeout, keepAliveTimeout },
     (req, res) => handleRequest(req, res, ctx),
   );
+
+  // headersTimeout does not cover a connection that sends nothing at all, so an
+  // explicit inactivity timeout on the socket is required against slowloris.
+  if (idleTimeout > 0) {
+    server.on("connection", (socket) => socket.setTimeout(idleTimeout, () => socket.destroy()));
+  }
 
   return {
     server,
@@ -163,15 +183,15 @@ function buildValidators(routes) {
 const configAjv = new Ajv({ allErrors: true, useDefaults: true, strict: false });
 
 function validatePluginConfig(plugin) {
-  if (plugin.configSchema === undefined) return;
-  const config = plugin.config ?? {};
+  if (plugin.configSchema === undefined) return undefined;
+  const config = plugin.config === undefined ? {} : structuredClone(plugin.config);
   const validate = configAjv.compile(plugin.configSchema);
   if (!validate(config)) {
     throw new Error(
       `config for plugin "${plugin.name}" is invalid: ${configAjv.errorsText(validate.errors)}`,
     );
   }
-  plugin.config = config;
+  return config;
 }
 
 function assertNeedsSatisfied(plugins) {
@@ -189,6 +209,7 @@ async function handleRequest(req, res, ctx) {
   const { env, logger, routes, validators, maxBodySize } = ctx;
   const requestId = `req-${randomUUID()}`;
   let route = null;
+  let bodyConsumed = false;
 
   try {
     const method = req.method;
@@ -215,6 +236,7 @@ async function handleRequest(req, res, ctx) {
 
     assertContentType(req, route);
     const body = await readBody(req, route, maxBodySize);
+    bodyConsumed = true;
 
     if (validator?.request && !validator.request(body)) {
       throw new HttpError(
@@ -236,10 +258,14 @@ async function handleRequest(req, res, ctx) {
       params: {},
       query: Object.fromEntries(url.searchParams),
       headers: req.headers,
-      config: route.plugin.config,
+      config: route.config,
     });
 
     const { status, body: resultBody, headers: resultHeaders } = normalizeResult(result);
+
+    if ((status === 204 || status === 205) && resultBody !== undefined && resultBody !== null) {
+      throw new HttpError(500, "BODY_NOT_ALLOWED", `${status} response must not have a body`);
+    }
 
     const declaredStatuses = Object.keys(route.operation.responses ?? {});
     if (!declaredStatuses.includes(String(status))) {
@@ -268,18 +294,21 @@ async function handleRequest(req, res, ctx) {
       logger,
       requestId,
       validator: route ? validators.get(routeKey(route)) : null,
+      closeConnection: !bodyConsumed,
     });
   }
+}
+
+function isJsonContentType(value) {
+  const mime = (value ?? "").split(";")[0].trim().toLowerCase();
+  return mime === "application/json" || mime.endsWith("+json");
 }
 
 function assertContentType(req, route) {
   const content = route.operation.requestBody?.content;
   if (!content) return;
-  if (
-    content["application/json"] &&
-    !/^application\/json\b/i.test((req.headers["content-type"] ?? "").trim())
-  ) {
-    throw new HttpError(415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json");
+  if (content["application/json"] && !isJsonContentType(req.headers["content-type"] ?? "")) {
+    throw new HttpError(415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json or a +json media type");
   }
 }
 
@@ -361,11 +390,17 @@ function sendJson(res, status, body, headers = {}) {
 }
 
 function sendEmpty(res, status) {
-  res.writeHead(status, { "content-length": "0" });
+  // RFC 7230 §3.3.2 forbids Content-Length on 204 (and Node skips it anyway once
+  // _hasBody is false); 205 may carry Content-Length: 0.
+  if (status === 204) {
+    res.writeHead(status);
+  } else {
+    res.writeHead(status, { "content-length": "0" });
+  }
   res.end();
 }
 
-function respondWithError(res, err, { env, logger, requestId, validator }) {
+function respondWithError(res, err, { env, logger, requestId, validator, closeConnection }) {
   const status = err instanceof HttpError ? err.status : 500;
   const body = errorBody(err, requestId, env);
 
@@ -377,5 +412,10 @@ function respondWithError(res, err, { env, logger, requestId, validator }) {
     );
   }
 
-  sendJson(res, status, body);
+  // When we error before the request body was read, the connection still has
+  // unread bytes; respond with Connection: close so the socket is torn down and
+  // does not linger half-open.
+  const headers = {};
+  if (closeConnection) headers["connection"] = "close";
+  sendJson(res, status, body, headers);
 }
