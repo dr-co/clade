@@ -6,6 +6,10 @@
   "bin": {
     "clade": "./bin/cli.js"
   },
+  "files": [
+    "bin",
+    "lib"
+  ],
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js"
