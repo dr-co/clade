@@ -12,30 +12,14 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              required:
-                - count
-              additionalProperties: false
-              properties:
-                count:
-                  type: integer
-                  minimum: 1
-                name:
-                  type: string
-                  default: "мир"
+              $ref: "#/components/schemas/EchoRequest"
       responses:
         "200":
           description: приветствие
           content:
             application/json:
               schema:
-                type: object
-                required:
-                  - greeting
-                additionalProperties: false
-                properties:
-                  greeting:
-                    type: string
+                $ref: "#/components/schemas/EchoResponse"
         "400":
           description: единый формат ошибки
           content:
@@ -44,6 +28,26 @@ paths:
                 $ref: "#/components/schemas/Error"
 components:
   schemas:
+    EchoRequest:
+      type: object
+      required:
+        - count
+      additionalProperties: false
+      properties:
+        count:
+          type: integer
+          minimum: 1
+        name:
+          type: string
+          default: "мир"
+    EchoResponse:
+      type: object
+      required:
+        - greeting
+      additionalProperties: false
+      properties:
+        greeting:
+          type: string
     Error:
       type: object
       required:
@@ -56,6 +60,7 @@ components:
             - code
             - message
             - request_id
+          additionalProperties: false
           properties:
             code:
               type: string

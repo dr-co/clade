@@ -1,5 +1,6 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+import http from "node:http";
 import { buildApp } from "@prion/service-runtime";
 import { plugin } from "../src/plugin.js";
 
@@ -21,6 +22,22 @@ function post(target, path, body) {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
+  });
+}
+
+function rawRequest({ port, path, method = "POST", headers = {}, chunks = [] }) {
+  return new Promise((resolve) => {
+    const req = http.request(
+      { host: "127.0.0.1", port, path, method, headers },
+      (res) => {
+        let data = "";
+        res.on("data", (c) => (data += c));
+        res.on("end", () => resolve({ status: res.statusCode, body: data }));
+      },
+    );
+    req.on("error", (e) => resolve({ error: e.message }));
+    for (const chunk of chunks) req.write(chunk);
+    req.end();
   });
 }
 
@@ -64,6 +81,12 @@ test("healthz отвечает у хоста", async () => {
   const res = await fetch(`${baseUrl}/healthz`);
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { status: "ok" });
+});
+
+test("readyz отвечает у хоста", async () => {
+  const res = await fetch(`${baseUrl}/readyz`);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { status: "ready" });
 });
 
 test("500: ответ хендлера не соответствует спеке", async () => {
@@ -110,17 +133,302 @@ test("500: ответ хендлера не соответствует спек�
   }
 });
 
-test("production: ошибка без stack", async () => {
+test("production: ошибка без stack и details", async () => {
   const a = buildApp({ plugins: [plugin], env: "production" });
   await a.listen(0, "127.0.0.1");
   try {
-    const target = `http://127.0.0.1:${a.address().port}`;
-    const res = await post(target, "/tickets/echo", {});
+    const res = await post(`http://127.0.0.1:${a.address().port}`, "/tickets/echo", {});
     assert.equal(res.status, 400);
     const body = await res.json();
     assert.equal(body.error.code, "VALIDATION_ERROR");
     assert.equal("stack" in body.error, false);
+    assert.equal("details" in body.error, false);
   } finally {
     await a.close();
   }
 });
+
+test("env по умолчанию production (без stack/details)", async () => {
+  const a = buildApp({ plugins: [plugin] });
+  await a.listen(0, "127.0.0.1");
+  try {
+    const res = await post(`http://127.0.0.1:${a.address().port}`, "/tickets/echo", {});
+    assert.equal(res.status, 400);
+    const body = await res.json();
+    assert.equal("stack" in body.error, false);
+    assert.equal("details" in body.error, false);
+  } finally {
+    await a.close();
+  }
+});
+
+test("413: Content-Length больше лимита", async () => {
+  const a = buildApp({ plugins: [plugin], env: "test", maxBodySize: 1024 });
+  await a.listen(0, "127.0.0.1");
+  try {
+    const res = await post(`http://127.0.0.1:${a.address().port}`, "/tickets/echo", {
+      count: 1,
+      padding: "x".repeat(2048),
+    });
+    assert.equal(res.status, 413);
+    const body = await res.json();
+    assert.equal(body.error.code, "PAYLOAD_TOO_LARGE");
+  } finally {
+    await a.close();
+  }
+});
+
+test("413: фактический размер больше лимита (chunked)", async () => {
+  const a = buildApp({ plugins: [plugin], env: "test", maxBodySize: 32 });
+  await a.listen(0, "127.0.0.1");
+  try {
+    const result = await rawRequest({
+      port: a.address().port,
+      path: "/tickets/echo",
+      headers: { "content-type": "application/json" },
+      chunks: ["x".repeat(16), "x".repeat(16), "x".repeat(16)],
+    });
+    assert.equal(result.status, 413);
+    assert.equal(JSON.parse(result.body).error.code, "PAYLOAD_TOO_LARGE");
+  } finally {
+    await a.close();
+  }
+});
+
+test("415: неверный Content-Type", async () => {
+  const res = await fetch(`${baseUrl}/tickets/echo`, {
+    method: "POST",
+    headers: { "content-type": "text/plain" },
+    body: JSON.stringify({ count: 1 }),
+  });
+  assert.equal(res.status, 415);
+  const body = await res.json();
+  assert.equal(body.error.code, "UNSUPPORTED_MEDIA_TYPE");
+});
+
+test("415: нет Content-Type", async () => {
+  const result = await rawRequest({
+    port: app.address().port,
+    path: "/tickets/echo",
+    chunks: [JSON.stringify({ count: 1 })],
+  });
+  assert.equal(result.status, 415);
+  assert.equal(JSON.parse(result.body).error.code, "UNSUPPORTED_MEDIA_TYPE");
+});
+
+test("buildApp падает при коллизии маршрутов", () => {
+  const make = (name) => ({
+    name,
+    spec: {
+      openapi: "3.1.0",
+      paths: { "/x": { post: { operationId: "x", responses: {} } } },
+    },
+    mount: "/dup",
+    configSchema: { type: "object" },
+    needs: [],
+    handlers: { x: () => ({}) },
+  });
+  assert.throws(() => buildApp({ plugins: [make("a"), make("b")] }), /route collision/);
+});
+
+test("configSchema: кастомный конфиг доходит до хендлера", async () => {
+  const custom = { ...plugin, config: { greetingPrefix: "Hi", punctuation: "?" } };
+  const a = buildApp({ plugins: [custom], env: "test" });
+  await a.listen(0, "127.0.0.1");
+  try {
+    const res = await post(`http://127.0.0.1:${a.address().port}`, "/tickets/echo", { count: 1 });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { greeting: "Hi, мир?" });
+  } finally {
+    await a.close();
+  }
+});
+
+test("configSchema: невалидный конфиг → buildApp падает", () => {
+  const bad = { ...plugin, config: { greetingPrefix: 123 } };
+  assert.throws(() => buildApp({ plugins: [bad] }), /config for plugin "tickets" is invalid/);
+});
+
+test("error-ответ валидируется против объявленной схемы ($ref)", async () => {
+  const logs = [];
+  const badErr = {
+    name: "baderr",
+    spec: {
+      openapi: "3.1.0",
+      paths: {
+        "/x": {
+          post: {
+            operationId: "x",
+            requestBody: {
+              required: true,
+              content: {
+                "application/json": {
+                  schema: { type: "object", required: ["a"], properties: { a: { type: "integer" } } },
+                },
+              },
+            },
+            responses: {
+              "200": {
+                content: { "application/json": { schema: { type: "object", properties: { ok: { type: "boolean" } } } } },
+              },
+              "400": {
+                content: { "application/json": { schema: { $ref: "#/components/schemas/Impossible" } } },
+              },
+            },
+          },
+        },
+      },
+      components: {
+        schemas: {
+          Impossible: { type: "object", required: ["not_produced"], properties: { not_produced: { type: "string" } } },
+        },
+      },
+    },
+    mount: "/baderr",
+    configSchema: { type: "object" },
+    needs: [],
+    handlers: { x: () => ({ ok: true }) },
+  };
+
+  const a = buildApp({ plugins: [badErr], env: "test", logger: (level, msg) => logs.push([level, msg]) });
+  await a.listen(0, "127.0.0.1");
+  try {
+    const res = await post(`http://127.0.0.1:${a.address().port}`, "/baderr/x", {});
+    assert.equal(res.status, 400);
+    assert.ok(
+      logs.some(([level, msg]) => level === "error" && msg.includes("does not match spec")),
+      "ожидали, что 400-ответ будет реально провалидирован против объявленной схемы",
+    );
+  } finally {
+    await a.close();
+  }
+});
+
+test("201: код ответа из спеки", async () => {
+  const codes = makeCodesPlugin();
+  const a = buildApp({ plugins: [codes], env: "test" });
+  await a.listen(0, "127.0.0.1");
+  try {
+    const res = await fetch(`http://127.0.0.1:${a.address().port}/codes/created`, { method: "POST" });
+    assert.equal(res.status, 201);
+    assert.deepEqual(await res.json(), { id: 7 });
+  } finally {
+    await a.close();
+  }
+});
+
+test("204: ответ без тела", async () => {
+  const codes = makeCodesPlugin();
+  const a = buildApp({ plugins: [codes], env: "test" });
+  await a.listen(0, "127.0.0.1");
+  try {
+    const res = await fetch(`http://127.0.0.1:${a.address().port}/codes/empty`, { method: "POST" });
+    assert.equal(res.status, 204);
+    assert.equal(await res.text(), "");
+  } finally {
+    await a.close();
+  }
+});
+
+test("500: хендлер вернул код, которого нет в спеке", async () => {
+  const codes = makeCodesPlugin();
+  const a = buildApp({ plugins: [codes], env: "test" });
+  await a.listen(0, "127.0.0.1");
+  try {
+    const res = await fetch(`http://127.0.0.1:${a.address().port}/codes/badstatus`, { method: "POST" });
+    assert.equal(res.status, 500);
+    const body = await res.json();
+    assert.equal(body.error.code, "RESPONSE_VALIDATION_ERROR");
+  } finally {
+    await a.close();
+  }
+});
+
+test("таймауты сервера берутся из конфига", () => {
+  const a = buildApp({ plugins: [plugin], requestTimeout: 120_000, headersTimeout: 30_000, keepAliveTimeout: 1_000 });
+  assert.equal(a.server.requestTimeout, 120_000);
+  assert.equal(a.server.headersTimeout, 30_000);
+  assert.equal(a.server.keepAliveTimeout, 1_000);
+
+  const b = buildApp({ plugins: [plugin] });
+  assert.equal(b.server.requestTimeout, 300_000);
+  assert.equal(b.server.headersTimeout, 60_000);
+  assert.equal(b.server.keepAliveTimeout, 5_000);
+});
+
+test("graceful shutdown: close останавливает сервер", async () => {
+  const a = buildApp({ plugins: [plugin], env: "test" });
+  await a.listen(0, "127.0.0.1");
+  const url = `http://127.0.0.1:${a.address().port}`;
+  assert.equal((await fetch(`${url}/healthz`)).status, 200);
+  await a.close();
+  assert.equal(a.address(), null);
+  await assert.rejects(fetch(`${url}/healthz`));
+});
+
+test("graceful shutdown: закрывает idle keep-alive соединение", async () => {
+  const a = buildApp({ plugins: [plugin], env: "test" });
+  await a.listen(0, "127.0.0.1");
+  const { port } = a.address();
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+
+  await new Promise((resolve, reject) => {
+    http
+      .get({ host: "127.0.0.1", port, path: "/healthz", agent }, (res) => {
+        res.resume();
+        res.on("end", resolve);
+      })
+      .on("error", reject);
+  });
+
+  await a.close({ timeout: 1_000 });
+  assert.equal(a.address(), null);
+  agent.destroy();
+});
+
+function makeCodesPlugin() {
+  return {
+    name: "codes",
+    spec: {
+      openapi: "3.1.0",
+      paths: {
+        "/created": {
+          post: {
+            operationId: "created",
+            responses: {
+              "201": {
+                content: {
+                  "application/json": {
+                    schema: { type: "object", required: ["id"], properties: { id: { type: "integer" } } },
+                  },
+                },
+              },
+            },
+          },
+        },
+        "/empty": {
+          post: {
+            operationId: "empty",
+            responses: { "204": { description: "no content" } },
+          },
+        },
+        "/badstatus": {
+          post: {
+            operationId: "badstatus",
+            responses: {
+              "200": { content: { "application/json": { schema: { type: "object" } } } },
+            },
+          },
+        },
+      },
+    },
+    mount: "/codes",
+    configSchema: { type: "object" },
+    needs: [],
+    handlers: {
+      created: () => ({ status: 201, body: { id: 7 } }),
+      empty: () => ({ status: 204, body: undefined }),
+      badstatus: () => ({ status: 999, body: {} }),
+    },
+  };
+}

@@ -1,3 +1,4 @@
 export function echo(ctx) {
-  return { greeting: `Привет, ${ctx.body.name}!` };
+  const { greetingPrefix, punctuation } = ctx.config;
+  return { greeting: `${greetingPrefix}, ${ctx.body.name}${punctuation}` };
 }

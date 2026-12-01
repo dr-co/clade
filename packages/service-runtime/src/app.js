@@ -11,19 +11,28 @@ const defaultLogger = (level, message) => {
 };
 
 export function buildApp(config) {
-  const env = config.env ?? "development";
+  const env = config.env ?? "production";
   const logger = config.logger ?? defaultLogger;
   const plugins = config.plugins ?? [];
+  const maxBodySize = config.maxBodySize ?? 1024 * 1024;
+  const requestTimeout = config.requestTimeout ?? 300_000;
+  const headersTimeout = config.headersTimeout ?? 60_000;
+  const keepAliveTimeout = config.keepAliveTimeout ?? 5_000;
+  const gracefulShutdownTimeout = config.gracefulShutdownTimeout ?? 10_000;
 
   assertNeedsSatisfied(plugins);
   for (const plugin of plugins) validatePluginConfig(plugin);
 
   const routes = buildRoutes(plugins);
+  assertNoRouteCollisions(routes);
   const validators = buildValidators(routes);
 
-  const server = http.createServer((req, res) => {
-    handleRequest(req, res, { env, logger, routes, validators });
-  });
+  const ctx = { env, logger, routes, validators, maxBodySize };
+
+  const server = http.createServer(
+    { requestTimeout, headersTimeout, keepAliveTimeout },
+    (req, res) => handleRequest(req, res, ctx),
+  );
 
   return {
     server,
@@ -36,10 +45,18 @@ export function buildApp(config) {
           resolve(server);
         });
       }),
-    close: () =>
-      new Promise((resolve, reject) =>
-        server.close((err) => (err ? reject(err) : resolve())),
-      ),
+    close: (opts = {}) => {
+      const timeout = opts.timeout ?? gracefulShutdownTimeout;
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => server.closeAllConnections(), timeout);
+        timer.unref();
+        server.close(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+        server.closeIdleConnections();
+      });
+    },
   };
 }
 
@@ -53,6 +70,7 @@ function buildRoutes(plugins) {
         if (operation?.operationId) {
           routes.push({
             method: method.toUpperCase(),
+            specPath,
             path: `/${specPath.replace(/^\/+/, "")}`,
             operation,
             operationId: operation.operationId,
@@ -80,36 +98,80 @@ function routeKey(route) {
   return `${route.method} ${routePath(route)}`;
 }
 
+function assertNoRouteCollisions(routes) {
+  const seen = new Set();
+  for (const route of routes) {
+    const key = routeKey(route);
+    if (seen.has(key)) {
+      throw new Error(`route collision: ${key}`);
+    }
+    seen.add(key);
+  }
+}
+
+const esc = (part) => String(part).replace(/~/g, "~0").replace(/\//g, "~1");
+
+function requestPointer(route) {
+  return `/paths/${esc(route.specPath)}/${route.method.toLowerCase()}/requestBody/content/application~1json/schema`;
+}
+
+function responsePointer(route, statusCode) {
+  return `/paths/${esc(route.specPath)}/${route.method.toLowerCase()}/responses/${esc(statusCode)}/content/application~1json/schema`;
+}
+
 function buildValidators(routes) {
   // strict:false — the OpenAPI 3.1 Schema Object may carry annotation keywords
   // (example, discriminator, xml) that are not JSON Schema 2020-12 assertions;
   // ajv would otherwise flag them as unknown keywords.
+  //
+  // Each plugin's whole spec is registered once, and every request/response schema
+  // is compiled through a $ref into it, so $ref: "#/components/schemas/..." resolves
+  // against that plugin's own spec document.
   const ajv = new Ajv({ allErrors: true, useDefaults: true, strict: false });
-  const validators = new Map();
 
+  const specIds = new Map();
+  let nextId = 0;
   for (const route of routes) {
-    const request = route.operation.requestBody?.content?.["application/json"];
-    const response = route.operation.responses?.["200"]?.content?.["application/json"];
-    validators.set(routeKey(route), {
-      validateRequest: request?.schema ? ajv.compile(request.schema) : null,
-      requireBody: route.operation.requestBody?.required === true,
-      validateResponse: response?.schema ? ajv.compile(response.schema) : null,
-    });
+    if (!specIds.has(route.plugin)) {
+      specIds.set(route.plugin, `spec-${nextId++}`);
+      ajv.addSchema(route.plugin.spec, specIds.get(route.plugin));
+    }
+  }
+
+  const validators = new Map();
+  for (const route of routes) {
+    const specId = specIds.get(route.plugin);
+    const entry = { request: null, responses: new Map() };
+
+    if (route.operation.requestBody?.content?.["application/json"]?.schema) {
+      entry.request = ajv.compile({ $ref: `${specId}#${requestPointer(route)}` });
+      entry.requireBody = route.operation.requestBody?.required === true;
+    }
+
+    for (const [statusCode, response] of Object.entries(route.operation.responses ?? {})) {
+      if (response?.content?.["application/json"]?.schema) {
+        entry.responses.set(statusCode, ajv.compile({ $ref: `${specId}#${responsePointer(route, statusCode)}` }));
+      }
+    }
+
+    validators.set(routeKey(route), entry);
   }
 
   return validators;
 }
 
-const configAjv = new Ajv({ allErrors: true, strict: false });
+const configAjv = new Ajv({ allErrors: true, useDefaults: true, strict: false });
 
 function validatePluginConfig(plugin) {
-  if (plugin.config === undefined || plugin.configSchema === undefined) return;
+  if (plugin.configSchema === undefined) return;
+  const config = plugin.config ?? {};
   const validate = configAjv.compile(plugin.configSchema);
-  if (!validate(plugin.config)) {
+  if (!validate(config)) {
     throw new Error(
       `config for plugin "${plugin.name}" is invalid: ${configAjv.errorsText(validate.errors)}`,
     );
   }
+  plugin.config = config;
 }
 
 function assertNeedsSatisfied(plugins) {
@@ -123,8 +185,11 @@ function assertNeedsSatisfied(plugins) {
   }
 }
 
-async function handleRequest(req, res, { env, logger, routes, validators }) {
+async function handleRequest(req, res, ctx) {
+  const { env, logger, routes, validators, maxBodySize } = ctx;
   const requestId = `req-${randomUUID()}`;
+  let route = null;
+
   try {
     const method = req.method;
     const url = new URL(req.url, "http://localhost");
@@ -136,21 +201,27 @@ async function handleRequest(req, res, { env, logger, routes, validators }) {
       sendJson(res, 200, { status: "ok" });
       return;
     }
+    if (method === "GET" && pathname === "/readyz") {
+      sendJson(res, 200, { status: "ready" });
+      return;
+    }
 
-    const route = routes.find((candidate) => candidate.method === method && routePath(candidate) === pathname);
+    route = routes.find((candidate) => candidate.method === method && routePath(candidate) === pathname);
     if (!route) {
       throw new HttpError(404, "NOT_FOUND", `No route for ${method} ${pathname}`);
     }
 
     const validator = validators.get(routeKey(route));
-    const body = await readBody(req, route);
 
-    if (validator?.validateRequest && !validator.validateRequest(body)) {
+    assertContentType(req, route);
+    const body = await readBody(req, route, maxBodySize);
+
+    if (validator?.request && !validator.request(body)) {
       throw new HttpError(
         400,
         "VALIDATION_ERROR",
         "Request validation failed",
-        ajvDetails(validator.validateRequest.errors),
+        ajvDetails(validator.request.errors),
       );
     }
 
@@ -165,26 +236,62 @@ async function handleRequest(req, res, { env, logger, routes, validators }) {
       params: {},
       query: Object.fromEntries(url.searchParams),
       headers: req.headers,
+      config: route.plugin.config,
     });
 
-    if (validator?.validateResponse && !validator.validateResponse(result)) {
+    const { status, body: resultBody, headers: resultHeaders } = normalizeResult(result);
+
+    const declaredStatuses = Object.keys(route.operation.responses ?? {});
+    if (!declaredStatuses.includes(String(status))) {
+      throw new HttpError(
+        500,
+        "RESPONSE_VALIDATION_ERROR",
+        `Handler returned status ${status}, which is not declared in the spec`,
+      );
+    }
+
+    const responseValidator = validator?.responses.get(String(status));
+    if (responseValidator && !responseValidator(resultBody)) {
       throw new HttpError(
         500,
         "RESPONSE_VALIDATION_ERROR",
         "Handler returned a response that does not match the spec",
-        ajvDetails(validator.validateResponse.errors),
+        ajvDetails(responseValidator.errors),
       );
     }
 
-    sendJson(res, 200, result);
+    if (status === 204 || status === 205) sendEmpty(res, status);
+    else sendJson(res, status, resultBody, resultHeaders);
   } catch (err) {
-    sendError(res, err, env, requestId);
+    respondWithError(res, err, {
+      env,
+      logger,
+      requestId,
+      validator: route ? validators.get(routeKey(route)) : null,
+    });
   }
 }
 
-async function readBody(req, route) {
+function assertContentType(req, route) {
+  const content = route.operation.requestBody?.content;
+  if (!content) return;
+  if (
+    content["application/json"] &&
+    !/^application\/json\b/i.test((req.headers["content-type"] ?? "").trim())
+  ) {
+    throw new HttpError(415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json");
+  }
+}
+
+async function readBody(req, route, maxBodySize) {
   if (!route.operation.requestBody) return undefined;
-  const raw = await collectBody(req);
+
+  const contentLength = Number.parseInt(req.headers["content-length"] ?? "", 10);
+  if (Number.isFinite(contentLength) && contentLength > maxBodySize) {
+    throw new HttpError(413, "PAYLOAD_TOO_LARGE", `Request body exceeds ${maxBodySize} bytes`);
+  }
+
+  const raw = await collectBody(req, maxBodySize);
 
   if (route.operation.requestBody?.required && raw.trim() === "") {
     throw new HttpError(400, "VALIDATION_ERROR", "Request body is required");
@@ -200,13 +307,39 @@ async function readBody(req, route) {
   return parsed;
 }
 
-function collectBody(req) {
+function collectBody(req, maxBytes) {
   return new Promise((resolve, reject) => {
     const chunks = [];
-    req.on("data", (chunk) => chunks.push(chunk));
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    let size = 0;
+    let exceeded = false;
+
+    req.on("data", (chunk) => {
+      if (exceeded) return;
+      size += chunk.length;
+      if (size > maxBytes) {
+        exceeded = true;
+        reject(new HttpError(413, "PAYLOAD_TOO_LARGE", `Request body exceeds ${maxBytes} bytes`));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (!exceeded) resolve(Buffer.concat(chunks).toString("utf8"));
+    });
     req.on("error", reject);
   });
+}
+
+function normalizeResult(result) {
+  if (
+    result &&
+    typeof result === "object" &&
+    typeof result.status === "number" &&
+    Object.hasOwn(result, "body")
+  ) {
+    return { status: result.status, body: result.body, headers: result.headers };
+  }
+  return { status: 200, body: result, headers: undefined };
 }
 
 function ajvDetails(errors) {
@@ -217,16 +350,32 @@ function ajvDetails(errors) {
   }));
 }
 
-function sendJson(res, status, body) {
+function sendJson(res, status, body, headers = {}) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(payload),
+    ...headers,
   });
   res.end(payload);
 }
 
-function sendError(res, err, env, requestId) {
+function sendEmpty(res, status) {
+  res.writeHead(status, { "content-length": "0" });
+  res.end();
+}
+
+function respondWithError(res, err, { env, logger, requestId, validator }) {
   const status = err instanceof HttpError ? err.status : 500;
-  sendJson(res, status, errorBody(err, requestId, env));
+  const body = errorBody(err, requestId, env);
+
+  const responseValidator = validator?.responses.get(String(status));
+  if (responseValidator && !responseValidator(body)) {
+    logger(
+      "error",
+      `error response for status ${status} does not match spec: ${JSON.stringify(responseValidator.errors)}`,
+    );
+  }
+
+  sendJson(res, status, body);
 }

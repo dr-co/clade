@@ -22,8 +22,10 @@ export function errorBody(err, requestId, env) {
     },
   };
 
-  if (isHttp && err.details !== undefined) body.error.details = err.details;
-  if (env !== "production") body.error.stack = err.stack;
+  if (env !== "production") {
+    if (isHttp && err.details !== undefined) body.error.details = err.details;
+    body.error.stack = err.stack;
+  }
 
   return body;
 }
