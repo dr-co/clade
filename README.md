@@ -72,7 +72,7 @@ it. Nothing else to wire: no router, no bootstrap, no server.
 ```
 services/tickets/   an example service
 tools/clade/        the runtime and the CLI
-docs/               architecture decisions (currently in Russian)
+docs/ru/            architecture decisions (in Russian for now)
 ```
 
 ## Tests
