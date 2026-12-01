@@ -1,0 +1,13 @@
+{
+  "name": "@prion/service-tickets",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/main.js"
+  },
+  "dependencies": {
+    "@prion/service-runtime": "0.1.0",
+    "yaml": "^2.9.1"
+  }
+}
