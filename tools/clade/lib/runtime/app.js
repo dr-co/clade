@@ -88,10 +88,12 @@ function buildRoutes(plugins) {
     const mount = normalizeMount(plugin.mount ?? `/${plugin.name}`);
     const mountSegments = mount === "/" ? [] : parsePath(mount);
     for (const [specPath, pathItem] of Object.entries(plugin.spec?.paths ?? {})) {
+      const specSegments = parsePath(specPath);
+      assertNoDuplicateParams(specPath, specSegments);
       for (const method of HTTP_METHODS) {
         const operation = pathItem?.[method];
         if (operation?.operationId) {
-          const fullSegments = [...mountSegments, ...parsePath(specPath)];
+          const fullSegments = [...mountSegments, ...specSegments];
           routes.push({
             method: method.toUpperCase(),
             specPath,
@@ -102,6 +104,7 @@ function buildRoutes(plugins) {
             mount,
             fullSegments,
             staticCount: fullSegments.filter((segment) => segment.type === "literal").length,
+            pathParams: collectPathParams(specPath, method, pathItem, operation),
           });
         }
       }
@@ -111,6 +114,33 @@ function buildRoutes(plugins) {
   // /users/{id}. Sorting by the number of literal segments gives that priority.
   routes.sort((a, b) => b.staticCount - a.staticCount);
   return routes;
+}
+
+function assertNoDuplicateParams(specPath, segments) {
+  const seen = new Set();
+  for (const segment of segments) {
+    if (segment.type === "param") {
+      if (seen.has(segment.name)) {
+        throw new Error(`path "${specPath}" declares the parameter "{${segment.name}}" more than once`);
+      }
+      seen.add(segment.name);
+    }
+  }
+}
+
+function collectPathParams(specPath, method, pathItem, operation) {
+  const byName = new Map();
+  const add = (params, basePointer) => {
+    for (const [index, param] of Object.entries(params ?? [])) {
+      if (param?.in === "path" && param?.name) {
+        byName.set(param.name, `${basePointer}/parameters/${index}/schema`);
+      }
+    }
+  };
+  // Operation-level parameters override pathItem-level ones.
+  add(pathItem?.parameters, `/paths/${esc(specPath)}`);
+  add(operation?.parameters, `/paths/${esc(specPath)}/${method}`);
+  return [...byName].map(([name, pointer]) => ({ name, pointer }));
 }
 
 function parsePath(path) {
@@ -125,7 +155,13 @@ function parsePath(path) {
 }
 
 function matchRoute(routes, method, pathname) {
-  const segments = pathname.split("/").filter(Boolean);
+  const raw = pathname.split("/");
+  // Drop the empty segment produced by the leading slash, but keep any other
+  // empty segment: a double slash or a trailing slash is a malformed path and
+  // must 404, not collapse into a neighbouring route.
+  const segments = raw[0] === "" ? raw.slice(1) : raw;
+  if (segments.some((segment) => segment === "")) return null;
+
   for (const route of routes) {
     if (route.method !== method || route.fullSegments.length !== segments.length) continue;
 
@@ -229,23 +265,23 @@ function buildValidators(routes) {
       }
     }
 
-    for (const [index, param] of Object.entries(route.operation.parameters ?? [])) {
-      if (param?.in === "path" && param?.schema) {
-        entry.params.push({
-          name: param.name,
-          validate: paramAjv.compile({ $ref: `${specId}#${paramPointer(route, index)}` }),
-        });
-      }
+    for (const param of route.pathParams ?? []) {
+      // Wrap the raw value in an object so ajv's coerceTypes writes the coerced
+      // value back (primitives are passed by value and would not be updated).
+      entry.params.push({
+        name: param.name,
+        validate: paramAjv.compile({
+          type: "object",
+          required: ["value"],
+          properties: { value: { $ref: `${specId}#${param.pointer}` } },
+        }),
+      });
     }
 
     validators.set(routeKey(route), entry);
   }
 
   return validators;
-}
-
-function paramPointer(route, index) {
-  return `/paths/${esc(route.specPath)}/${route.method.toLowerCase()}/parameters/${index}/schema`;
 }
 
 const configAjv = new Ajv({ allErrors: true, useDefaults: true, strict: false });
@@ -305,7 +341,8 @@ async function handleRequest(req, res, ctx) {
     const validator = validators.get(routeKey(route));
 
     for (const param of validator?.params ?? []) {
-      if (!param.validate(params[param.name])) {
+      const box = { value: params[param.name] };
+      if (!param.validate(box)) {
         throw new HttpError(
           400,
           "VALIDATION_ERROR",
@@ -313,6 +350,7 @@ async function handleRequest(req, res, ctx) {
           ajvDetails(param.validate.errors),
         );
       }
+      params[param.name] = box.value;
     }
 
     assertContentType(req, route);

@@ -49,9 +49,14 @@ export async function find(ctx) {
 }
 ```
 
-- `access: write` → the handle talks to the master.
-- `access: read` → the handle round-robins across replicas. If a replica is
-  unreachable, the next one is tried; if all fail, the last error is raised.
+- `access: write` → the handle is the real `pg.Pool` for the master: the full
+  pool surface is available (`query`, `connect`, `on("error")`, `totalCount`,
+  `idleCount`, ...). This is what lets a library such as better-auth take the
+  handle directly.
+- `access: read` → the handle is a round-robin dispatcher, not a single pool:
+  it guarantees `query`, `connect` and `end`, and tries the next replica when
+  one is unreachable. Pool internals (`on("error")`, `totalCount`, ...) are not
+  exposed there because a read handle may span several pools.
 
 Connections are lazy: a pool is opened on first use, one per (service, database)
 handle, and every pool is closed on shutdown.

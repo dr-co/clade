@@ -92,7 +92,9 @@ databases:
 ```
 
 Handlers get a lazy, pooled connection through `ctx.db(name)`: `write` reaches
-the master, `read` round-robins across replicas with failover. Migrations are
+the master and returns the real `pg.Pool`; `read` round-robins across replicas
+with failover and returns a dispatcher that guarantees `query`/`connect`/`end`.
+Migrations are
 run with dbmate (`clade database migration create|upgrade|downgrade -n <name>`),
 always against the master.
 
