@@ -19,6 +19,13 @@ export { buildApp, HttpError } from "./runtime/index.js";
 export { loadManifest } from "./manifest.js";
 export { loadCluster } from "./cluster.js";
 export { initCluster, createService } from "./scaffold.js";
+export {
+  runTests,
+  generateTestFiles,
+  testEnvContent,
+  collectServiceNames,
+  serviceHasMigrations,
+} from "./test.js";
 
 const configAjv = new Ajv({ allErrors: true, useDefaults: true, strict: false });
 

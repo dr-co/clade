@@ -1,0 +1,171 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { stringify } from "yaml";
+import { loadCluster } from "./cluster.js";
+import { loadManifest } from "./manifest.js";
+import { findMigrationsDatabase, migrationsDir, resolveMasterUrl, runDbMate } from "./migrations.js";
+
+const BASE_PORT = 55432;
+
+export function generateTestFiles(clusterConfig) {
+  const services = {};
+  const env = {};
+  const nodeNames = [];
+  let port = BASE_PORT;
+
+  const addNode = (dbName, role, urlEnv) => {
+    const hostPort = port;
+    port += 1;
+    // sslmode=disable: dbmate negotiates SSL by default, and the throwaway
+    // postgres:16 container runs with SSL off.
+    env[urlEnv] = `postgres://test:test@127.0.0.1:${hostPort}/test?sslmode=disable`;
+    services[`${dbName}-${role}`] = {
+      image: "postgres:16",
+      environment: { POSTGRES_USER: "test", POSTGRES_PASSWORD: "test", POSTGRES_DB: "test" },
+      ports: [`${hostPort}:5432`],
+      healthcheck: {
+        test: ["CMD-SHELL", "pg_isready -U test"],
+        interval: "1s",
+        timeout: "3s",
+        retries: 30,
+      },
+    };
+    nodeNames.push(`${dbName}-${role}`);
+  };
+
+  for (const [dbName, db] of Object.entries(clusterConfig.databases ?? {})) {
+    addNode(dbName, "master", db.master.urlEnv);
+    db.replicas.forEach((replica, index) => addNode(dbName, `replica-${index}`, replica.urlEnv));
+  }
+
+  return { compose: stringify({ services }), env, nodeNames };
+}
+
+export function testEnvContent(envMap) {
+  return `${Object.entries(envMap).map(([key, value]) => `${key}=${value}`).join("\n")}\n`;
+}
+
+export function collectServiceNames(servicesDir) {
+  const root = resolve(servicesDir);
+  if (!existsSync(root)) return [];
+  return readdirSync(root, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && existsSync(join(root, entry.name, "service.yaml")))
+    .map((entry) => entry.name)
+    .sort();
+}
+
+export function serviceHasMigrations(serviceDir) {
+  const manifest = loadManifest(serviceDir);
+  return Object.values(manifest.databases ?? {}).some((decl) => decl.migrations);
+}
+
+export async function runTests(options = {}) {
+  const {
+    names = [],
+    keep = false,
+    noDb = false,
+    servicesDir = "services",
+    cluster = "cluster.yaml",
+    cwd = process.cwd(),
+  } = options;
+
+  const resolvedServicesDir = resolve(cwd, servicesDir);
+  const serviceNames = names.length ? names : collectServiceNames(resolvedServicesDir);
+
+  if (noDb) {
+    return runNodeTests({ cwd, servicesDir: resolvedServicesDir, names: serviceNames, env: {} });
+  }
+
+  const dockerCheck = spawnSync("docker", ["compose", "version"], { encoding: "utf8", stdio: "ignore" });
+  if (dockerCheck.error || dockerCheck.status !== 0) {
+    throw new Error("docker is not available (clade test needs docker compose for databases)");
+  }
+
+  const clusterPath = resolve(cwd, cluster);
+  const clusterConfig = loadCluster(clusterPath);
+  const { compose, env, nodeNames } = generateTestFiles(clusterConfig);
+
+  const composeFile = join(cwd, "compose.test.generated.yaml");
+  const envFile = join(cwd, "test.env");
+  writeFileSync(composeFile, compose, "utf8");
+  writeFileSync(envFile, testEnvContent(env), "utf8");
+
+  try {
+    const up = spawnSync("docker", ["compose", "-f", composeFile, "up", "-d"], { cwd, stdio: "inherit" });
+    if (up.status !== 0) {
+      throw new Error("docker compose up failed");
+    }
+
+    for (const node of nodeNames) {
+      await waitForNode(composeFile, node, cwd);
+    }
+
+    for (const name of serviceNames) {
+      const dir = join(resolvedServicesDir, name);
+      if (!existsSync(dir) || !serviceHasMigrations(dir)) continue;
+      upgradeServiceMigrations({ serviceDir: dir, cluster: clusterPath, env });
+    }
+
+    return runNodeTests({ cwd, servicesDir: resolvedServicesDir, names: serviceNames, env });
+  } finally {
+    if (!keep) {
+      spawnSync("docker", ["compose", "-f", composeFile, "down", "-v"], { cwd, stdio: "ignore" });
+    }
+  }
+}
+
+function upgradeServiceMigrations({ serviceDir, cluster, env }) {
+  const manifest = loadManifest(serviceDir);
+  const { dbName, decl } = findMigrationsDatabase(manifest);
+  const clusterConfig = loadCluster(cluster);
+  const url = resolveMasterUrl(clusterConfig, dbName, env);
+  runDbMate({ migrationsDir: migrationsDir(serviceDir, decl), url, command: "up" });
+}
+
+async function waitForNode(composeFile, node, cwd) {
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    const ready = spawnSync(
+      "docker",
+      ["compose", "-f", composeFile, "exec", "-T", node, "pg_isready", "-U", "test"],
+      { encoding: "utf8" },
+    );
+    if (ready.status === 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  throw new Error(`postgres node "${node}" did not become ready in time`);
+}
+
+function collectTestFiles(servicesDir, names) {
+  const files = [];
+  for (const name of names) {
+    const testDir = join(servicesDir, name, "test");
+    if (!existsSync(testDir)) continue;
+    for (const entry of readdirSync(testDir)) {
+      if (entry.endsWith(".test.js")) files.push(join(testDir, entry));
+    }
+  }
+  return files;
+}
+
+function runNodeTests({ cwd, servicesDir, names, env }) {
+  const files = collectTestFiles(servicesDir, names);
+  if (files.length === 0) {
+    console.error("no test files found under services/*/test");
+    return 0;
+  }
+
+  const childEnv = { ...process.env, ...env };
+  // If clade test itself runs under a test runner, the inherited NODE_TEST_CONTEXT
+  // would make the inner node --test treat itself as a recursive run and skip the
+  // files; strip it so the inner run is a fresh one.
+  delete childEnv.NODE_TEST_CONTEXT;
+
+  const result = spawnSync(process.execPath, ["--test", ...files], {
+    cwd,
+    stdio: "inherit",
+    env: childEnv,
+  });
+  if (result.error) throw result.error;
+  return result.status ?? 1;
+}

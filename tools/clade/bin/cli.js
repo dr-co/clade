@@ -6,6 +6,7 @@ import {
   migrationDowngrade,
   initCluster,
   createService,
+  runTests,
 } from "../lib/index.js";
 
 const USAGE = `Usage: clade <command> [options]
@@ -15,6 +16,7 @@ Commands:
   service create           Create a new service
   serve                    Run one or more services by name
   database migration       Manage database migrations
+  test                     Run service tests against a throwaway database cluster
 
 Run 'clade <command> --help' for details.
 `;
@@ -40,6 +42,20 @@ const SERVE_USAGE = `Usage: clade serve -n <name> [-n <name>...] [-p <port>] [--
 Options:
   -n, --name <name>        Service name (repeatable, order preserved)
   -p, --port <port>        Port to listen on (default: 4310)
+      --services-dir <dir> Directory containing service folders (default: services)
+      --cluster <file>     Cluster topology file (default: cluster.yaml)
+  -h, --help               Show this help
+`;
+
+const TEST_USAGE = `Usage: clade test [-n <service>...] [--keep] [--no-db] [--services-dir <dir>] [--cluster <file>]
+
+Generate a throwaway postgres cluster from cluster.yaml, apply migrations,
+run service tests, then tear the cluster down.
+
+Options:
+  -n, --name <name>        Test only this service (repeatable)
+      --keep               Leave the generated cluster running after the run
+      --no-db              Skip the database steps and just run the tests
       --services-dir <dir> Directory containing service folders (default: services)
       --cluster <file>     Cluster topology file (default: cluster.yaml)
   -h, --help               Show this help
@@ -271,6 +287,58 @@ function runService(args) {
   }
 }
 
+async function runTest(args) {
+  const opts = { names: [], keep: false, noDb: false, servicesDir: "services", cluster: "cluster.yaml" };
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    const nextValue = () => {
+      if (i + 1 >= args.length) fail(`option ${arg} requires a value`);
+      i += 1;
+      return args[i];
+    };
+
+    switch (arg) {
+      case "-n":
+      case "--name":
+        opts.names.push(nextValue());
+        break;
+      case "--keep":
+        opts.keep = true;
+        break;
+      case "--no-db":
+        opts.noDb = true;
+        break;
+      case "--services-dir":
+        opts.servicesDir = nextValue();
+        break;
+      case "--cluster":
+        opts.cluster = nextValue();
+        break;
+      case "-h":
+      case "--help":
+        console.log(TEST_USAGE);
+        process.exit(0);
+        break;
+      default:
+        fail(`unknown option: ${arg}\n\n${TEST_USAGE}`);
+    }
+  }
+
+  try {
+    const code = await runTests({
+      names: opts.names,
+      keep: opts.keep,
+      noDb: opts.noDb,
+      servicesDir: opts.servicesDir,
+      cluster: opts.cluster,
+    });
+    process.exit(code);
+  } catch (err) {
+    fail(err.message);
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2);
 
@@ -303,6 +371,11 @@ async function main() {
 
   if (command === "service") {
     runService(rest);
+    return;
+  }
+
+  if (command === "test") {
+    await runTest(rest);
     return;
   }
 
