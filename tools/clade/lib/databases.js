@@ -2,18 +2,6 @@ import pg from "pg";
 
 const { Pool } = pg;
 
-export function resolveDatabaseUrls(cluster, env = {}) {
-  const out = {};
-  for (const [name, db] of Object.entries(cluster?.databases ?? {})) {
-    out[name] = {
-      type: db.type,
-      master: env[db.master.urlEnv],
-      replicas: (db.replicas ?? []).map((replica) => env[replica.urlEnv]),
-    };
-  }
-  return out;
-}
-
 export function assertSingleWriter(services) {
   const writers = new Map();
   for (const service of services) {
@@ -33,13 +21,12 @@ export function assertSingleWriter(services) {
 
 export function createDatabaseContext({ services, cluster, env = {} }) {
   assertSingleWriter(services);
-  const urls = resolveDatabaseUrls(cluster, env);
 
   // Fail fast on a missing cluster entry; the URL value itself is resolved
   // lazily, at connection time, from the env object.
   for (const service of services) {
     for (const dbName of Object.keys(service.databases ?? {})) {
-      if (!urls[dbName]) {
+      if (!cluster?.databases?.[dbName]) {
         throw new Error(`service "${service.name}" needs database "${dbName}", but cluster.yaml does not define it`);
       }
     }
@@ -48,8 +35,11 @@ export function createDatabaseContext({ services, cluster, env = {} }) {
   const handles = new Map();
   const pools = new Set();
 
-  function poolFor(url, label) {
-    if (!url) throw new Error(`${label}: database URL is not set`);
+  function poolFor(dbName, urlEnv) {
+    const url = env[urlEnv];
+    if (!url) {
+      throw new Error(`database "${dbName}": environment variable ${urlEnv} is not set`);
+    }
     const pool = new Pool({ connectionString: url });
     pools.add(pool);
     return pool;
@@ -63,20 +53,20 @@ export function createDatabaseContext({ services, cluster, env = {} }) {
     const decl = service?.databases?.[dbName];
     if (!decl) throw new Error(`service "${serviceName}" has no database "${dbName}"`);
 
-    const topology = urls[dbName];
-    const handle = decl.access === "write" ? writeHandle(topology) : readHandle(topology);
+    const topology = cluster.databases[dbName];
+    const handle = decl.access === "write" ? writeHandle(dbName, topology) : readHandle(dbName, topology);
     handles.set(key, handle);
     return handle;
   }
 
-  function writeHandle(topology) {
-    const pool = poolFor(topology.master, `master for database`);
+  function writeHandle(dbName, topology) {
+    const pool = poolFor(dbName, topology.master.urlEnv);
     return { query: (text, params) => pool.query(text, params) };
   }
 
-  function readHandle(topology) {
+  function readHandle(dbName, topology) {
     const targets = topology.replicas?.length ? topology.replicas : [topology.master];
-    const replicaPools = targets.map((url, index) => poolFor(url, `replica ${index}`));
+    const replicaPools = targets.map((replica) => poolFor(dbName, replica.urlEnv));
     let next = 0;
 
     return {

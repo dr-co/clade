@@ -42,11 +42,11 @@ export function createMigrationFile(dir, now = new Date()) {
 }
 
 export function runDbMate({ migrationsDir: dir, url, command }) {
+  // The database URL is passed through DATABASE_URL, never as a CLI argument,
+  // so a password embedded in the URL is not exposed in the process list.
   const result = spawnSync(
     "dbmate",
     [
-      "--url",
-      url,
       "--migrations-dir",
       dir,
       "--no-dump-schema",
@@ -55,7 +55,10 @@ export function runDbMate({ migrationsDir: dir, url, command }) {
       "0",
       command,
     ],
-    { encoding: "utf8" },
+    {
+      encoding: "utf8",
+      env: { ...process.env, DATABASE_URL: url },
+    },
   );
 
   if (result.error) {

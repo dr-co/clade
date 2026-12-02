@@ -69,6 +69,11 @@ function parseDatabases(value, name) {
     if (decl.migrations !== undefined && typeof decl.migrations !== "string") {
       throw new Error(`service "${name}": databases.${dbName}.migrations must be a string`);
     }
+    if (decl.migrations !== undefined && decl.access !== "write") {
+      throw new Error(
+        `service "${name}": database "${dbName}" has migrations but access is "${decl.access}" (migrations require access: write)`,
+      );
+    }
 
     databases[dbName] = {
       access: decl.access,

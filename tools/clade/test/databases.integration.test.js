@@ -16,6 +16,16 @@ const dbmateAvailable = (() => {
 })();
 const migrationSkip = skip || (dbmateAvailable ? false : "dbmate is not installed");
 
+function dbNameOf(url) {
+  return new URL(url).pathname.replace(/^\//, "");
+}
+
+function dsnFor(url, dbName) {
+  const parsed = new URL(url);
+  parsed.pathname = `/${dbName}`;
+  return parsed.toString();
+}
+
 function makeService({ access, migrations } = {}) {
   const root = mkdtempSync(join(tmpdir(), "clade-it-"));
   const serviceDir = join(root, "svc");
@@ -29,11 +39,11 @@ function makeService({ access, migrations } = {}) {
   writeFileSync(join(serviceDir, "config.schema.json"), JSON.stringify({ type: "object" }));
   writeFileSync(
     join(serviceDir, "openapi.yaml"),
-    `openapi: 3.1.0\npaths:\n  /ping:\n    post:\n      operationId: ping\n      responses:\n        "200":\n          content:\n            application/json:\n              schema:\n                type: object\n                required: [n]\n                properties:\n                  n: { type: integer }\n`,
+    `openapi: 3.1.0\npaths:\n  /ping:\n    post:\n      operationId: ping\n      responses:\n        "200":\n          content:\n            application/json:\n              schema:\n                type: object\n                required: [n, db]\n                properties:\n                  n: { type: integer }\n                  db: { type: string }\n`,
   );
   writeFileSync(
     join(serviceDir, "src", "handlers.js"),
-    'export async function ping(ctx) {\n  const r = await ctx.db("testdb").query("SELECT 1 AS n");\n  return { n: Number(r.rows[0].n) };\n}\n',
+    'export async function ping(ctx) {\n  const r = await ctx.db("testdb").query("SELECT 1 AS n, current_database() AS db");\n  return { n: Number(r.rows[0].n), db: r.rows[0].db };\n}\n',
   );
 
   return { root, serviceDir, clusterFile: join(root, "cluster.yaml") };
@@ -60,13 +70,24 @@ test("ctx.db: write обращается к мастеру", { skip }, async () 
   try {
     const { status, body } = await ping(app);
     assert.equal(status, 200);
-    assert.deepEqual(body, { n: 1 });
+    assert.equal(body.n, 1);
   } finally {
     await app.close();
   }
 });
 
 test("ctx.db: read ходит по репликам (round-robin)", { skip }, async () => {
+  const ro1 = dbNameOf(dsn);
+  const ro2 = `${ro1}_ro2`;
+  const ro2dsn = dsnFor(dsn, ro2);
+
+  const admin = new pg.Client({ connectionString: dsn });
+  await admin.connect();
+  await admin.query(`CREATE DATABASE ${ro2}`).catch((err) => {
+    if (!/already exists/.test(err.message)) throw err;
+  });
+  await admin.end();
+
   const { root, clusterFile } = makeService({ access: "read" });
   writeFileSync(
     clusterFile,
@@ -80,16 +101,23 @@ test("ctx.db: read ходит по репликам (round-robin)", { skip }, as
     host: "127.0.0.1",
     env: "test",
     cluster: clusterFile,
-    processEnv: { TESTDB_URL: dsn, TESTDB_RO1: dsn, TESTDB_RO2: dsn },
+    processEnv: { TESTDB_URL: dsn, TESTDB_RO1: dsn, TESTDB_RO2: ro2dsn },
   });
   try {
+    const seen = new Set();
     for (let i = 0; i < 4; i += 1) {
       const { status, body } = await ping(app);
       assert.equal(status, 200);
-      assert.deepEqual(body, { n: 1 });
+      seen.add(body.db);
     }
+    assert.deepEqual(seen, new Set([ro1, ro2]));
   } finally {
     await app.close();
+
+    const cleanup = new pg.Client({ connectionString: dsn });
+    await cleanup.connect();
+    await cleanup.query(`DROP DATABASE IF EXISTS ${ro2} WITH (FORCE)`);
+    await cleanup.end();
   }
 });
 
@@ -112,7 +140,7 @@ test("ctx.db: read переживает падение реплики", { skip }
   try {
     const { status, body } = await ping(app);
     assert.equal(status, 200);
-    assert.deepEqual(body, { n: 1 });
+    assert.equal(body.n, 1);
   } finally {
     await app.close();
   }

@@ -1,12 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadManifest } from "../lib/manifest.js";
 import { loadCluster } from "../lib/cluster.js";
-import { assertSingleWriter, resolveDatabaseUrls } from "../lib/databases.js";
-import { createMigrationFile, findMigrationsDatabase } from "../lib/migrations.js";
+import { assertSingleWriter, createDatabaseContext } from "../lib/databases.js";
+import { createMigrationFile, findMigrationsDatabase, runDbMate } from "../lib/migrations.js";
 
 function writeService(yaml) {
   const dir = mkdtempSync(join(tmpdir(), "clade-db-"));
@@ -51,6 +51,11 @@ test("loadManifest: migrations не строка — ошибка", () => {
   assert.throws(() => loadManifest(dir), /migrations must be a string/);
 });
 
+test("loadManifest: read + migrations — ошибка при загрузке", () => {
+  const dir = writeService("type: plugin\ndatabases:\n  users:\n    access: read\n    migrations: db/migrations\n");
+  assert.throws(() => loadManifest(dir), /database "users" has migrations but access is "read"/);
+});
+
 test("loadCluster: читает master и replicas", () => {
   const file = writeCluster(
     "databases:\n  users:\n    type: postgresql\n    master:\n      url_env: DB_URL\n    replicas:\n      - url_env: DB_RO1\n      - url_env: DB_RO2\n",
@@ -89,19 +94,15 @@ test("assertSingleWriter: write + read — ок", () => {
   );
 });
 
-test("resolveDatabaseUrls: резолвит url_env из env-объекта", () => {
-  const cluster = {
-    databases: {
-      users: {
-        type: "postgresql",
-        master: { urlEnv: "DB_URL" },
-        replicas: [{ urlEnv: "DB_RO1" }],
-      },
+test("createDatabaseContext: незаданный url_env — внятная ошибка", () => {
+  const ctx = createDatabaseContext({
+    services: [service("svc", { users: { access: "write" } })],
+    cluster: {
+      databases: { users: { type: "postgresql", master: { urlEnv: "DB_USERS_URL" }, replicas: [] } },
     },
-  };
-  assert.deepEqual(resolveDatabaseUrls(cluster, { DB_URL: "postgres://m", DB_RO1: "postgres://r1" }), {
-    users: { type: "postgresql", master: "postgres://m", replicas: ["postgres://r1"] },
+    env: {},
   });
+  assert.throws(() => ctx.db("svc", "users"), /database "users": environment variable DB_USERS_URL is not set/);
 });
 
 test("findMigrationsDatabase: нет миграций — ошибка", () => {
@@ -130,4 +131,31 @@ test("createMigrationFile: создаёт файл по шаблону dbmate", 
   assert.match(file, /20261202102030_migration\.sql$/);
   assert.equal(readFileSync(file, "utf8"), "-- migrate:up\n\n\n-- migrate:down\n");
   assert.deepEqual(readdirSync(dir), ["20261202102030_migration.sql"]);
+});
+
+test("runDbMate: URL не попадает в argv, только в DATABASE_URL", () => {
+  const dir = mkdtempSync(join(tmpdir(), "clade-dbmate-"));
+  const bin = join(dir, "dbmate");
+  writeFileSync(
+    bin,
+    '#!/usr/bin/env node\nconst fs = require("node:fs");\nfs.writeFileSync(process.env.RECORD_FILE, JSON.stringify({ argv: process.argv.slice(2), url: process.env.DATABASE_URL || null }));\n',
+  );
+  chmodSync(bin, 0o755);
+  const record = join(dir, "record.json");
+
+  const prevPath = process.env.PATH;
+  const prevRecord = process.env.RECORD_FILE;
+  process.env.PATH = `${dir}:${prevPath}`;
+  process.env.RECORD_FILE = record;
+  try {
+    runDbMate({ migrationsDir: "/tmp/migrations", url: "postgres://user:secret@host/db", command: "up" });
+  } finally {
+    process.env.PATH = prevPath;
+    process.env.RECORD_FILE = prevRecord;
+  }
+
+  const data = JSON.parse(readFileSync(record, "utf8"));
+  assert.equal(data.argv.includes("postgres://user:secret@host/db"), false);
+  assert.equal(data.argv.some((arg) => arg.includes("secret")), false);
+  assert.equal(data.url, "postgres://user:secret@host/db");
 });
