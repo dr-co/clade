@@ -1,5 +1,5 @@
-import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { stringify } from "yaml";
 import { loadCluster } from "./cluster.js";
@@ -60,6 +60,14 @@ export function serviceHasMigrations(serviceDir) {
   return Object.values(manifest.databases ?? {}).some((decl) => decl.migrations);
 }
 
+export function cleanupTestCluster(cwd) {
+  const composeFile = join(cwd, "compose.test.generated.yaml");
+  const envFile = join(cwd, "test.env");
+  spawnSync("docker", ["compose", "-f", composeFile, "down", "-v"], { cwd, stdio: "ignore" });
+  rmSync(composeFile, { force: true });
+  rmSync(envFile, { force: true });
+}
+
 export async function runTests(options = {}) {
   const {
     names = [],
@@ -68,13 +76,20 @@ export async function runTests(options = {}) {
     servicesDir = "services",
     cluster = "cluster.yaml",
     cwd = process.cwd(),
+    processEnv = {},
+    onChild,
   } = options;
 
   const resolvedServicesDir = resolve(cwd, servicesDir);
   const serviceNames = names.length ? names : collectServiceNames(resolvedServicesDir);
 
-  if (noDb) {
-    return runNodeTests({ cwd, servicesDir: resolvedServicesDir, names: serviceNames, env: {} });
+  const needsDatabases = serviceNames.some((name) => {
+    const dir = join(resolvedServicesDir, name);
+    return existsSync(dir) && Object.keys(loadManifest(dir).databases ?? {}).length > 0;
+  });
+
+  if (noDb || !needsDatabases) {
+    return runNodeTests({ cwd, servicesDir: resolvedServicesDir, names: serviceNames, env: processEnv, onChild });
   }
 
   const dockerCheck = spawnSync("docker", ["compose", "version"], { encoding: "utf8", stdio: "ignore" });
@@ -107,11 +122,15 @@ export async function runTests(options = {}) {
       upgradeServiceMigrations({ serviceDir: dir, cluster: clusterPath, env });
     }
 
-    return runNodeTests({ cwd, servicesDir: resolvedServicesDir, names: serviceNames, env });
+    return await runNodeTests({
+      cwd,
+      servicesDir: resolvedServicesDir,
+      names: serviceNames,
+      env: { ...processEnv, ...env },
+      onChild,
+    });
   } finally {
-    if (!keep) {
-      spawnSync("docker", ["compose", "-f", composeFile, "down", "-v"], { cwd, stdio: "ignore" });
-    }
+    if (!keep) cleanupTestCluster(cwd);
   }
 }
 
@@ -138,34 +157,42 @@ async function waitForNode(composeFile, node, cwd) {
 
 function collectTestFiles(servicesDir, names) {
   const files = [];
+  const missing = [];
   for (const name of names) {
     const testDir = join(servicesDir, name, "test");
-    if (!existsSync(testDir)) continue;
-    for (const entry of readdirSync(testDir)) {
-      if (entry.endsWith(".test.js")) files.push(join(testDir, entry));
+    const found = [];
+    if (existsSync(testDir)) {
+      for (const entry of readdirSync(testDir)) {
+        if (entry.endsWith(".test.js")) found.push(join(testDir, entry));
+      }
     }
+    if (found.length === 0) missing.push(name);
+    files.push(...found);
   }
-  return files;
+  return { files, missing };
 }
 
-function runNodeTests({ cwd, servicesDir, names, env }) {
-  const files = collectTestFiles(servicesDir, names);
+function runNodeTests({ cwd, servicesDir, names, env, onChild }) {
+  const { files, missing } = collectTestFiles(servicesDir, names);
   if (files.length === 0) {
-    console.error("no test files found under services/*/test");
-    return 0;
+    const message =
+      missing.length === 1
+        ? `no test files found for ${missing[0]}`
+        : `no test files found for: ${missing.join(", ")} (searched ${servicesDir}/*/test/*.test.js)`;
+    console.error(message);
+    return Promise.resolve(1);
   }
 
-  const childEnv = { ...process.env, ...env };
+  const childEnv = { ...env };
   // If clade test itself runs under a test runner, the inherited NODE_TEST_CONTEXT
   // would make the inner node --test treat itself as a recursive run and skip the
   // files; strip it so the inner run is a fresh one.
   delete childEnv.NODE_TEST_CONTEXT;
 
-  const result = spawnSync(process.execPath, ["--test", ...files], {
-    cwd,
-    stdio: "inherit",
-    env: childEnv,
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, ["--test", ...files], { cwd, stdio: "inherit", env: childEnv });
+    if (onChild) onChild(child);
+    child.on("error", () => resolve(1));
+    child.on("exit", (code, signal) => resolve(signal ? 1 : code ?? 1));
   });
-  if (result.error) throw result.error;
-  return result.status ?? 1;
 }

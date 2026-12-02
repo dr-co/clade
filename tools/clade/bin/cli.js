@@ -7,6 +7,7 @@ import {
   initCluster,
   createService,
   runTests,
+  cleanupTestCluster,
 } from "../lib/index.js";
 
 const USAGE = `Usage: clade <command> [options]
@@ -325,6 +326,19 @@ async function runTest(args) {
     }
   }
 
+  let testChild = null;
+  let shuttingDown = false;
+  const shutdown = (signal, code) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.error(`received ${signal}, shutting down`);
+    if (testChild && !testChild.killed) testChild.kill("SIGTERM");
+    cleanupTestCluster(process.cwd());
+    process.exit(code);
+  };
+  process.on("SIGINT", () => shutdown("SIGINT", 130));
+  process.on("SIGTERM", () => shutdown("SIGTERM", 143));
+
   try {
     const code = await runTests({
       names: opts.names,
@@ -332,6 +346,10 @@ async function runTest(args) {
       noDb: opts.noDb,
       servicesDir: opts.servicesDir,
       cluster: opts.cluster,
+      processEnv: process.env,
+      onChild: (child) => {
+        testChild = child;
+      },
     });
     process.exit(code);
   } catch (err) {

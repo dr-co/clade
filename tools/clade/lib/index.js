@@ -25,6 +25,7 @@ export {
   testEnvContent,
   collectServiceNames,
   serviceHasMigrations,
+  cleanupTestCluster,
 } from "./test.js";
 
 const configAjv = new Ajv({ allErrors: true, useDefaults: true, strict: false });

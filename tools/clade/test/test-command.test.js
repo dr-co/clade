@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
-import { generateTestFiles, testEnvContent, collectServiceNames, serviceHasMigrations } from "clade-cli";
+import { generateTestFiles, testEnvContent, collectServiceNames, serviceHasMigrations, runTests } from "clade-cli";
 
 const cli = fileURLToPath(new URL("../bin/cli.js", import.meta.url));
 const repoNodeModules = fileURLToPath(new URL("../../../node_modules", import.meta.url));
@@ -72,6 +72,26 @@ test("serviceHasMigrations: видит migrations в databases", () => {
   assert.equal(serviceHasMigrations(dir2), false);
 });
 
+test("runTests: сервис без БД не требует cluster.yaml и Docker", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "clade-testcmd-nodb-"));
+  mkdirSync(join(cwd, "services", "svc", "test"), { recursive: true });
+  writeFileSync(join(cwd, "services", "svc", "service.yaml"), "type: plugin\n");
+  writeFileSync(join(cwd, "services", "svc", "test", "ok.test.js"), "import { test } from 'node:test';\ntest('ok', () => {});\n");
+
+  // No cluster.yaml, no databases declared — must run without Docker.
+  const code = await runTests({ names: ["svc"], servicesDir: "services", cwd, processEnv: { ...process.env } });
+  assert.equal(code, 0);
+});
+
+test("runTests: пустой test/ → ненулевой код", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "clade-testcmd-empty-"));
+  mkdirSync(join(cwd, "services", "svc", "test"), { recursive: true });
+  writeFileSync(join(cwd, "services", "svc", "service.yaml"), "type: plugin\n");
+
+  const code = await runTests({ names: ["svc"], servicesDir: "services", cwd, processEnv: { ...process.env } });
+  assert.notEqual(code, 0);
+});
+
 const dockerOk = spawnSync("docker", ["compose", "version"], { stdio: "ignore" }).status === 0;
 const dbmateOk = spawnSync("dbmate", ["--version"], { stdio: "ignore" }).status === 0;
 const integrationSkip = dockerOk && dbmateOk ? false : "docker or dbmate is not available";
@@ -117,6 +137,6 @@ test("clade test: полный цикл на временном кластере
     assert.fail(`service test did not write the marker; stderr: ${result.stderr}\nstdout: ${result.stdout}`);
   }
   assert.equal(readFileSync(marker, "utf8"), "ok");
-  assert.ok(existsSync(join(cwd, "compose.test.generated.yaml")));
-  assert.ok(existsSync(join(cwd, "test.env")));
+  assert.equal(existsSync(join(cwd, "compose.test.generated.yaml")), false, "generated compose should be removed");
+  assert.equal(existsSync(join(cwd, "test.env")), false, "generated test.env should be removed");
 });
