@@ -398,7 +398,8 @@ async function handleRequest(req, res, ctx) {
     }
 
     const responseValidator = validator?.responses.get(String(status));
-    if (responseValidator && !responseValidator(resultBody)) {
+    const isBinary = resultBody instanceof Uint8Array;
+    if (responseValidator && !isBinary && !responseValidator(resultBody)) {
       throw new HttpError(
         500,
         "RESPONSE_VALIDATION_ERROR",
@@ -408,6 +409,7 @@ async function handleRequest(req, res, ctx) {
     }
 
     if (status === 204 || status === 205) sendEmpty(res, status);
+    else if (isBinary) sendBinary(res, status, resultBody, resultHeaders);
     else sendJson(res, status, resultBody, resultHeaders);
   } catch (err) {
     respondWithError(res, err, {
@@ -508,6 +510,15 @@ function sendJson(res, status, body, headers = {}) {
     ...headers,
   });
   res.end(payload);
+}
+
+function sendBinary(res, status, body, headers = {}) {
+  res.writeHead(status, {
+    "content-type": "application/octet-stream",
+    "content-length": body.byteLength,
+    ...headers,
+  });
+  res.end(body);
 }
 
 function sendEmpty(res, status) {
