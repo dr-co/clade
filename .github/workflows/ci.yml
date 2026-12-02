@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: install
+        run: npm ci
+
+      - name: tests
+        run: npm test
+
+      - name: cli smoke
+        run: |
+          node tools/clade/bin/cli.js --help
+          node tools/clade/bin/cli.js serve --help
+
+      - name: package contents
+        run: |
+          cd tools/clade
+          npm pack --dry-run 2>&1 | tee /tmp/pack.txt
+          if grep -q 'test/' /tmp/pack.txt; then
+            echo "tests leaked into the tarball" >&2
+            exit 1
+          fi
