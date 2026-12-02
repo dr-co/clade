@@ -4,15 +4,35 @@ import {
   migrationCreate,
   migrationUpgrade,
   migrationDowngrade,
+  initCluster,
+  createService,
 } from "../lib/index.js";
 
 const USAGE = `Usage: clade <command> [options]
 
 Commands:
+  init                     Create a cluster skeleton in the current directory
+  service create           Create a new service
   serve                    Run one or more services by name
   database migration       Manage database migrations
 
 Run 'clade <command> --help' for details.
+`;
+
+const INIT_USAGE = `Usage: clade init
+
+Create a cluster skeleton in the current directory: cluster.yaml, services/,
+.gitignore and README.md. Existing files are never overwritten.
+`;
+
+const SERVICE_USAGE = `Usage: clade service create <name> [--services-dir <dir>]
+
+Create services/<name>/ with service.yaml, config.schema.json, openapi.yaml,
+src/handlers.js and test/.
+
+Options:
+      --services-dir <dir> Directory containing service folders (default: services)
+  -h, --help               Show this help
 `;
 
 const SERVE_USAGE = `Usage: clade serve -n <name> [-n <name>...] [-p <port>] [--services-dir <dir>] [--cluster <file>]
@@ -186,6 +206,71 @@ function runDatabase(args) {
   }
 }
 
+function runInit(args) {
+  if (args.length > 0 && (args[0] === "--help" || args[0] === "-h")) {
+    console.log(INIT_USAGE);
+    process.exit(0);
+  }
+  if (args.length > 0) {
+    fail(`unknown option: ${args[0]}\n\n${INIT_USAGE}`);
+  }
+
+  try {
+    for (const file of initCluster()) {
+      console.log(`created ${file}`);
+    }
+  } catch (err) {
+    fail(err.message);
+  }
+}
+
+function runService(args) {
+  if (args.length === 0) {
+    fail(SERVICE_USAGE);
+  }
+
+  const [sub, ...rest] = args;
+  if (sub === "--help" || sub === "-h") {
+    console.log(SERVICE_USAGE);
+    process.exit(0);
+  }
+  if (sub !== "create") {
+    fail(`unknown service subcommand: ${sub}\n\n${SERVICE_USAGE}`);
+  }
+
+  let name;
+  let servicesDir = "services";
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (arg === "--services-dir") {
+      if (i + 1 >= rest.length) fail("option --services-dir requires a value");
+      i += 1;
+      servicesDir = rest[i];
+    } else if (arg === "--help" || arg === "-h") {
+      console.log(SERVICE_USAGE);
+      process.exit(0);
+    } else if (arg.startsWith("-")) {
+      fail(`unknown option: ${arg}\n\n${SERVICE_USAGE}`);
+    } else if (name === undefined) {
+      name = arg;
+    } else {
+      fail(`unexpected argument: ${arg}\n\n${SERVICE_USAGE}`);
+    }
+  }
+
+  if (name === undefined) {
+    fail(`no service name given\n\n${SERVICE_USAGE}`);
+  }
+
+  try {
+    for (const file of createService(name, { servicesDir })) {
+      console.log(`created ${file}`);
+    }
+  } catch (err) {
+    fail(err.message);
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2);
 
@@ -208,6 +293,16 @@ async function main() {
 
   if (command === "database") {
     runDatabase(rest);
+    return;
+  }
+
+  if (command === "init") {
+    runInit(rest);
+    return;
+  }
+
+  if (command === "service") {
+    runService(rest);
     return;
   }
 
