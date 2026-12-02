@@ -41,7 +41,28 @@ export function loadManifest(serviceDir) {
     sideservices: parseStringArray(raw.sideservices, name, "sideservices"),
     config: raw.config ?? {},
     databases: parseDatabases(raw.databases, name),
+    secrets: parseSecrets(raw.secrets, name),
   };
+}
+
+function parseSecrets(value, name) {
+  if (value === undefined) return {};
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`service "${name}": "secrets" must be a mapping`);
+  }
+
+  const secrets = {};
+  for (const [key, envVar] of Object.entries(value)) {
+    if (!/^[a-zA-Z][a-zA-Z0-9_]*$/.test(key)) {
+      throw new Error(`service "${name}": secrets key "${key}" must match [a-zA-Z][a-zA-Z0-9_]*`);
+    }
+    if (typeof envVar !== "string" || !/^[A-Z][A-Z0-9_]*$/.test(envVar)) {
+      throw new Error(`service "${name}": secrets.${key} must name an environment variable in UPPER_SNAKE`);
+    }
+    secrets[key] = envVar;
+  }
+
+  return secrets;
 }
 
 function parseStringArray(value, name, field) {

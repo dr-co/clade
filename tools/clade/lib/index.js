@@ -35,6 +35,10 @@ export async function serve(options = {}) {
 
   const plugins = await loadServices(names, servicesDir);
 
+  for (const plugin of plugins) {
+    plugin.secrets = resolvePluginSecrets(plugin.name, plugin.secrets, processEnv);
+  }
+
   let databases;
   if (plugins.some((plugin) => Object.keys(plugin.databases ?? {}).length > 0)) {
     if (!cluster) {
@@ -77,7 +81,20 @@ export async function loadService(serviceDir, name, root) {
     needs: [],
     handlers,
     databases: manifest.databases,
+    secrets: manifest.secrets,
   };
+}
+
+function resolvePluginSecrets(serviceName, declaration, env) {
+  const resolved = {};
+  for (const [secretName, envVar] of Object.entries(declaration ?? {})) {
+    const value = env[envVar];
+    if (value === undefined || value === "") {
+      throw new Error(`secret "${secretName}" needs environment variable ${envVar}`);
+    }
+    resolved[secretName] = value;
+  }
+  return resolved;
 }
 
 export function migrationCreate({ serviceName, servicesDir = "services" }) {

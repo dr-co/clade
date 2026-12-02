@@ -262,6 +262,7 @@ async function handleRequest(req, res, ctx) {
       headers: req.headers,
       config: route.config,
       db: databases ? (name) => databases.db(route.plugin.name, name) : undefined,
+      secrets: route.plugin.secrets ?? {},
     });
 
     const { status, body: resultBody, headers: resultHeaders } = normalizeResult(result);
