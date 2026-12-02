@@ -12,6 +12,20 @@ jobs:
       fail-fast: false
       matrix:
         node: [22, 24]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_USER: postgres
+          POSTGRES_DB: clade_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v5
 
@@ -23,13 +37,21 @@ jobs:
       - name: install
         run: npm ci
 
+      - name: install dbmate
+        run: |
+          curl -sSLo /usr/local/bin/dbmate https://github.com/amacneil/dbmate/releases/download/v2.38.2/dbmate-linux-amd64
+          chmod +x /usr/local/bin/dbmate
+
       - name: tests
         run: npm test
+        env:
+          CLADE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/clade_test
 
       - name: cli smoke
         run: |
           node tools/clade/bin/cli.js --help
           node tools/clade/bin/cli.js serve --help
+          node tools/clade/bin/cli.js database migration --help
 
       - name: package contents
         run: |

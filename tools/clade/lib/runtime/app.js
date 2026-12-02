@@ -14,6 +14,7 @@ export function buildApp(config) {
   const env = config.env ?? "production";
   const logger = config.logger ?? defaultLogger;
   const plugins = config.plugins ?? [];
+  const databases = config.databases;
   const maxBodySize = config.maxBodySize ?? 1024 * 1024;
   const requestTimeout = config.requestTimeout ?? 300_000;
   const keepAliveTimeout = config.keepAliveTimeout ?? 5_000;
@@ -41,7 +42,7 @@ export function buildApp(config) {
   assertNoRouteCollisions(routes);
   const validators = buildValidators(routes);
 
-  const ctx = { env, logger, routes, validators, maxBodySize };
+  const ctx = { env, logger, routes, validators, maxBodySize, databases };
 
   const server = http.createServer(
     { requestTimeout, headersTimeout, keepAliveTimeout },
@@ -70,8 +71,9 @@ export function buildApp(config) {
       return new Promise((resolve) => {
         const timer = setTimeout(() => server.closeAllConnections(), timeout);
         timer.unref();
-        server.close(() => {
+        server.close(async () => {
           clearTimeout(timer);
+          if (databases) await databases.close();
           resolve();
         });
         server.closeIdleConnections();
@@ -206,7 +208,7 @@ function assertNeedsSatisfied(plugins) {
 }
 
 async function handleRequest(req, res, ctx) {
-  const { env, logger, routes, validators, maxBodySize } = ctx;
+  const { env, logger, routes, validators, maxBodySize, databases } = ctx;
   const requestId = `req-${randomUUID()}`;
   let route = null;
   let bodyConsumed = false;
@@ -259,6 +261,7 @@ async function handleRequest(req, res, ctx) {
       query: Object.fromEntries(url.searchParams),
       headers: req.headers,
       config: route.config,
+      db: databases ? (name) => databases.db(route.plugin.name, name) : undefined,
     });
 
     const { status, body: resultBody, headers: resultHeaders } = normalizeResult(result);

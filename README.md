@@ -67,6 +67,37 @@ export function echo({ body, config }) {
 `name` is already filled in from the schema default by the time the handler sees
 it. Nothing else to wire: no router, no bootstrap, no server.
 
+## Databases
+
+A service declares what it needs in `service.yaml`; the cluster declares where
+it lives in `cluster.yaml`:
+
+```yaml
+# service.yaml
+databases:
+  users:
+    access: write          # write | read
+    migrations: db/migrations
+```
+
+```yaml
+# cluster.yaml
+databases:
+  users:
+    type: postgresql
+    master:
+      url_env: DB_USERS_URL
+    replicas:
+      - url_env: DB_USERS_RO1_URL
+```
+
+Handlers get a lazy, pooled connection through `ctx.db(name)`: `write` reaches
+the master, `read` round-robins across replicas with failover. Migrations are
+run with dbmate (`clade database migration create|upgrade|downgrade -n <name>`),
+always against the master.
+
+See [docs/databases.md](docs/databases.md) for the details.
+
 ## Layout
 
 ```

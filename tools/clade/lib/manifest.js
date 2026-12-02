@@ -40,6 +40,7 @@ export function loadManifest(serviceDir) {
     depends: parseStringArray(raw.depends, name, "depends"),
     sideservices: parseStringArray(raw.sideservices, name, "sideservices"),
     config: raw.config ?? {},
+    databases: parseDatabases(raw.databases, name),
   };
 }
 
@@ -49,4 +50,31 @@ function parseStringArray(value, name, field) {
     throw new Error(`service "${name}": "${field}" must be an array of strings`);
   }
   return [...value];
+}
+
+function parseDatabases(value, name) {
+  if (value === undefined) return {};
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`service "${name}": "databases" must be a mapping`);
+  }
+
+  const databases = {};
+  for (const [dbName, decl] of Object.entries(value)) {
+    if (decl === null || typeof decl !== "object" || Array.isArray(decl)) {
+      throw new Error(`service "${name}": databases.${dbName} must be a mapping`);
+    }
+    if (decl.access !== "write" && decl.access !== "read") {
+      throw new Error(`service "${name}": databases.${dbName}.access must be "write" or "read"`);
+    }
+    if (decl.migrations !== undefined && typeof decl.migrations !== "string") {
+      throw new Error(`service "${name}": databases.${dbName}.migrations must be a string`);
+    }
+
+    databases[dbName] = {
+      access: decl.access,
+      ...(decl.migrations !== undefined ? { migrations: decl.migrations } : {}),
+    };
+  }
+
+  return databases;
 }

@@ -5,8 +5,19 @@ import { parse } from "yaml";
 import Ajv from "ajv";
 import { buildApp } from "./runtime/index.js";
 import { loadManifest } from "./manifest.js";
+import { loadCluster } from "./cluster.js";
+import { createDatabaseContext } from "./databases.js";
+import {
+  createMigrationFile,
+  findMigrationsDatabase,
+  migrationsDir,
+  resolveMasterUrl,
+  runDbMate,
+} from "./migrations.js";
 
 export { buildApp, HttpError } from "./runtime/index.js";
+export { loadManifest } from "./manifest.js";
+export { loadCluster } from "./cluster.js";
 
 const configAjv = new Ajv({ allErrors: true, useDefaults: true, strict: false });
 
@@ -16,11 +27,22 @@ export async function serve(options = {}) {
     servicesDir = "services",
     port = 4310,
     host = "127.0.0.1",
+    cluster,
+    processEnv = {},
     ...buildOptions
   } = options;
 
   const plugins = await loadServices(names, servicesDir);
-  const app = buildApp({ plugins, ...buildOptions });
+
+  let databases;
+  if (plugins.some((plugin) => Object.keys(plugin.databases ?? {}).length > 0)) {
+    if (!cluster) {
+      throw new Error("services require databases, but no --cluster file was provided");
+    }
+    databases = createDatabaseContext({ services: plugins, cluster: loadCluster(cluster), env: processEnv });
+  }
+
+  const app = buildApp({ plugins, databases, ...buildOptions });
   await app.listen(port, host);
   return app;
 }
@@ -53,7 +75,42 @@ export async function loadService(serviceDir, name, root) {
     config,
     needs: [],
     handlers,
+    databases: manifest.databases,
   };
+}
+
+export function migrationCreate({ serviceName, servicesDir = "services" }) {
+  const root = resolve(servicesDir);
+  const serviceDir = serviceDirFor(serviceName, root);
+  const manifest = loadManifest(serviceDir);
+  const { decl } = findMigrationsDatabase(manifest);
+  return createMigrationFile(migrationsDir(serviceDir, decl));
+}
+
+export function migrationUpgrade({ serviceName, servicesDir = "services", cluster, processEnv = {} }) {
+  const root = resolve(servicesDir);
+  const serviceDir = serviceDirFor(serviceName, root);
+  const manifest = loadManifest(serviceDir);
+  const { dbName, decl } = findMigrationsDatabase(manifest);
+  const url = resolveMasterUrl(loadCluster(cluster), dbName, processEnv);
+  return runDbMate({ migrationsDir: migrationsDir(serviceDir, decl), url, command: "up" });
+}
+
+export function migrationDowngrade({ serviceName, servicesDir = "services", cluster, processEnv = {} }) {
+  const root = resolve(servicesDir);
+  const serviceDir = serviceDirFor(serviceName, root);
+  const manifest = loadManifest(serviceDir);
+  const { dbName, decl } = findMigrationsDatabase(manifest);
+  const url = resolveMasterUrl(loadCluster(cluster), dbName, processEnv);
+  return runDbMate({ migrationsDir: migrationsDir(serviceDir, decl), url, command: "down" });
+}
+
+function serviceDirFor(name, root) {
+  const dir = join(root, name);
+  if (!existsSync(dir)) {
+    throw new Error(`unknown service "${name}" in ${root}: found ${listServices(root)}`);
+  }
+  return dir;
 }
 
 function listServices(root) {
