@@ -1,2 +1,2 @@
 export { buildApp } from "./app.js";
-export { HttpError } from "./errors.js";
+export { HttpError, errorBody } from "./errors.js";

@@ -60,8 +60,9 @@ export function createDatabaseContext({ services, cluster, env = {} }) {
   }
 
   function writeHandle(dbName, topology) {
-    const pool = poolFor(dbName, topology.master.urlEnv);
-    return { query: (text, params) => pool.query(text, params) };
+    // A writer gets the real pg.Pool, so libraries like better-auth can use
+    // pool.query / pool.connect directly.
+    return poolFor(dbName, topology.master.urlEnv);
   }
 
   function readHandle(dbName, topology) {
@@ -69,22 +70,26 @@ export function createDatabaseContext({ services, cluster, env = {} }) {
     const replicaPools = targets.map((replica) => poolFor(dbName, replica.urlEnv));
     let next = 0;
 
-    return {
-      query: async (text, params) => {
-        let lastError;
-        for (let attempt = 0; attempt < replicaPools.length; attempt += 1) {
-          const index = (next + attempt) % replicaPools.length;
-          try {
-            const result = await replicaPools[index].query(text, params);
-            next = (index + 1) % replicaPools.length;
-            return result;
-          } catch (err) {
-            lastError = err;
-            if (!isConnectionError(err)) throw err;
-          }
+    async function pick(action) {
+      let lastError;
+      for (let attempt = 0; attempt < replicaPools.length; attempt += 1) {
+        const index = (next + attempt) % replicaPools.length;
+        try {
+          const result = await action(replicaPools[index]);
+          next = (index + 1) % replicaPools.length;
+          return result;
+        } catch (err) {
+          lastError = err;
+          if (!isConnectionError(err)) throw err;
         }
-        throw lastError;
-      },
+      }
+      throw lastError;
+    }
+
+    return {
+      query: (text, params) => pick((pool) => pool.query(text, params)),
+      connect: () => pick((pool) => pool.connect()),
+      end: () => Promise.all(replicaPools.map((pool) => pool.end().catch(() => {}))),
     };
   }
 

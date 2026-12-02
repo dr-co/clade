@@ -13,7 +13,8 @@
   ],
   "main": "lib/index.js",
   "exports": {
-    ".": "./lib/index.js"
+    ".": "./lib/index.js",
+    "./errors": "./lib/runtime/errors.js"
   },
   "dependencies": {
     "ajv": "^8.20.0",

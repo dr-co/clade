@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
 import { serve, migrationUpgrade, migrationDowngrade } from "clade-cli";
+import { createDatabaseContext } from "../lib/databases.js";
 
 const dsn = process.env.CLADE_TEST_DATABASE_URL;
 const skip = dsn ? false : "CLADE_TEST_DATABASE_URL is not set";
@@ -182,3 +183,22 @@ function disableSsl(url) {
   parsed.searchParams.set("sslmode", "disable");
   return parsed.toString();
 }
+
+test("ctx.db (write) отдаёт настоящий pg.Pool, query работает, close закрывает", { skip }, async () => {
+  const ctx = createDatabaseContext({
+    services: [{ name: "svc", databases: { testdb: { access: "write" } } }],
+    cluster: { databases: { testdb: { type: "postgresql", master: { urlEnv: "TESTDB_URL" }, replicas: [] } } },
+    env: { TESTDB_URL: dsn },
+  });
+
+  const pool = ctx.db("svc", "testdb");
+  assert.equal(typeof pool.query, "function");
+  assert.equal(typeof pool.connect, "function");
+  assert.equal(typeof pool.end, "function");
+
+  const result = await pool.query("select 1 as n");
+  assert.equal(Number(result.rows[0].n), 1);
+
+  await ctx.close();
+  await assert.rejects(pool.query("select 1"));
+});

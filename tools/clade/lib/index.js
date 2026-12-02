@@ -15,7 +15,7 @@ import {
   runDbMate,
 } from "./migrations.js";
 
-export { buildApp, HttpError } from "./runtime/index.js";
+export { buildApp, HttpError, errorBody } from "./runtime/index.js";
 export { loadManifest } from "./manifest.js";
 export { loadCluster } from "./cluster.js";
 export { initCluster, createService } from "./scaffold.js";

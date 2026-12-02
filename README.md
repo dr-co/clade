@@ -105,6 +105,15 @@ services/tickets/   an example service
 tools/clade/        the runtime and the CLI
 ```
 
+## Public API
+
+`clade-cli` exports `buildApp`, `serve`, `HttpError` and `errorBody` from its
+main entry. A handler throws `HttpError(status, code, message, details)` to
+answer with a status in the unified error shape instead of a plain `500`;
+`errorBody(err, requestId, env)` builds that shape and is exported for anything
+that needs to format errors itself. Both are also available from the
+`clade-cli/errors` subpath.
+
 ## Tests
 
 ```bash

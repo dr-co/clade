@@ -86,10 +86,12 @@ function buildRoutes(plugins) {
   const routes = [];
   for (const plugin of plugins) {
     const mount = normalizeMount(plugin.mount ?? `/${plugin.name}`);
+    const mountSegments = mount === "/" ? [] : parsePath(mount);
     for (const [specPath, pathItem] of Object.entries(plugin.spec?.paths ?? {})) {
       for (const method of HTTP_METHODS) {
         const operation = pathItem?.[method];
         if (operation?.operationId) {
+          const fullSegments = [...mountSegments, ...parsePath(specPath)];
           routes.push({
             method: method.toUpperCase(),
             specPath,
@@ -98,12 +100,58 @@ function buildRoutes(plugins) {
             operationId: operation.operationId,
             plugin,
             mount,
+            fullSegments,
+            staticCount: fullSegments.filter((segment) => segment.type === "literal").length,
           });
         }
       }
     }
   }
+  // Static segments win over parameters: /users/me must not fall through to
+  // /users/{id}. Sorting by the number of literal segments gives that priority.
+  routes.sort((a, b) => b.staticCount - a.staticCount);
   return routes;
+}
+
+function parsePath(path) {
+  return path
+    .split("/")
+    .filter(Boolean)
+    .map((segment) => {
+      const param = /^\{([^}]+)\}$/.exec(segment);
+      if (param) return { type: "param", name: param[1] };
+      return { type: "literal", value: segment };
+    });
+}
+
+function matchRoute(routes, method, pathname) {
+  const segments = pathname.split("/").filter(Boolean);
+  for (const route of routes) {
+    if (route.method !== method || route.fullSegments.length !== segments.length) continue;
+
+    const params = {};
+    let matched = true;
+    for (let i = 0; i < segments.length; i += 1) {
+      const pattern = route.fullSegments[i];
+      const value = segments[i];
+      if (pattern.type === "literal") {
+        if (pattern.value !== value) {
+          matched = false;
+          break;
+        }
+      } else {
+        try {
+          params[pattern.name] = decodeURIComponent(value);
+        } catch {
+          matched = false;
+          break;
+        }
+      }
+    }
+
+    if (matched) return { route, params };
+  }
+  return null;
 }
 
 function normalizeMount(mount) {
@@ -150,6 +198,10 @@ function buildValidators(routes) {
   // is compiled through a $ref into it, so $ref: "#/components/schemas/..." resolves
   // against that plugin's own spec document.
   const ajv = new Ajv({ allErrors: true, useDefaults: true, strict: false });
+  // Path parameters arrive as URL segments (strings); coerce so that a path
+  // param declared as integer is accepted and validated, not rejected as a type
+  // mismatch against a string.
+  const paramAjv = new Ajv({ allErrors: true, coerceTypes: true, strict: false });
 
   const specIds = new Map();
   let nextId = 0;
@@ -157,13 +209,14 @@ function buildValidators(routes) {
     if (!specIds.has(route.plugin)) {
       specIds.set(route.plugin, `spec-${nextId++}`);
       ajv.addSchema(route.plugin.spec, specIds.get(route.plugin));
+      paramAjv.addSchema(route.plugin.spec, specIds.get(route.plugin));
     }
   }
 
   const validators = new Map();
   for (const route of routes) {
     const specId = specIds.get(route.plugin);
-    const entry = { request: null, responses: new Map() };
+    const entry = { request: null, responses: new Map(), params: [] };
 
     if (route.operation.requestBody?.content?.["application/json"]?.schema) {
       entry.request = ajv.compile({ $ref: `${specId}#${requestPointer(route)}` });
@@ -176,10 +229,23 @@ function buildValidators(routes) {
       }
     }
 
+    for (const [index, param] of Object.entries(route.operation.parameters ?? [])) {
+      if (param?.in === "path" && param?.schema) {
+        entry.params.push({
+          name: param.name,
+          validate: paramAjv.compile({ $ref: `${specId}#${paramPointer(route, index)}` }),
+        });
+      }
+    }
+
     validators.set(routeKey(route), entry);
   }
 
   return validators;
+}
+
+function paramPointer(route, index) {
+  return `/paths/${esc(route.specPath)}/${route.method.toLowerCase()}/parameters/${index}/schema`;
 }
 
 const configAjv = new Ajv({ allErrors: true, useDefaults: true, strict: false });
@@ -229,12 +295,25 @@ async function handleRequest(req, res, ctx) {
       return;
     }
 
-    route = routes.find((candidate) => candidate.method === method && routePath(candidate) === pathname);
-    if (!route) {
+    const matched = matchRoute(routes, method, pathname);
+    if (!matched) {
       throw new HttpError(404, "NOT_FOUND", `No route for ${method} ${pathname}`);
     }
+    route = matched.route;
+    const params = matched.params;
 
     const validator = validators.get(routeKey(route));
+
+    for (const param of validator?.params ?? []) {
+      if (!param.validate(params[param.name])) {
+        throw new HttpError(
+          400,
+          "VALIDATION_ERROR",
+          `Path parameter "${param.name}" is invalid`,
+          ajvDetails(param.validate.errors),
+        );
+      }
+    }
 
     assertContentType(req, route);
     const body = await readBody(req, route, maxBodySize);
@@ -257,7 +336,7 @@ async function handleRequest(req, res, ctx) {
     const result = await handler({
       requestId,
       body,
-      params: {},
+      params,
       query: Object.fromEntries(url.searchParams),
       headers: req.headers,
       config: route.config,
