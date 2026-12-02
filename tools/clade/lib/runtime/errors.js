@@ -8,7 +8,7 @@ export class HttpError extends Error {
   }
 }
 
-export function errorBody(err, requestId, env) {
+export function errorBody(err, requestId, env, expose = false) {
   const isHttp = err instanceof HttpError;
   const body = {
     error: {
@@ -22,7 +22,7 @@ export function errorBody(err, requestId, env) {
     },
   };
 
-  if (env !== "production") {
+  if (expose || env !== "production") {
     if (isHttp && err.details !== undefined) body.error.details = err.details;
     body.error.stack = err.stack;
   }

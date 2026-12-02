@@ -14,6 +14,7 @@ export function buildApp(config) {
   const env = config.env ?? "production";
   const logger = config.logger ?? defaultLogger;
   const plugins = config.plugins ?? [];
+  const exposeErrors = config.exposeErrors === true;
   const databases = config.databases;
   const maxBodySize = config.maxBodySize ?? 1024 * 1024;
   const requestTimeout = config.requestTimeout ?? 300_000;
@@ -310,7 +311,7 @@ function assertNeedsSatisfied(plugins) {
 }
 
 async function handleRequest(req, res, ctx) {
-  const { env, logger, routes, validators, maxBodySize, databases } = ctx;
+  const { env, exposeErrors, logger, routes, validators, maxBodySize, databases } = ctx;
   const requestId = `req-${randomUUID()}`;
   let route = null;
   let bodyConsumed = false;
@@ -412,8 +413,14 @@ async function handleRequest(req, res, ctx) {
     else if (isBinary) sendBinary(res, status, resultBody, resultHeaders);
     else sendJson(res, status, resultBody, resultHeaders);
   } catch (err) {
+    const status = err instanceof HttpError ? err.status : 500;
+    if (status >= 500) {
+      const where = `${req.method} ${req.url} request_id=${requestId}`;
+      logger("error", `${where} failed: ${err?.stack ?? err}`);
+    }
     respondWithError(res, err, {
       env,
+      exposeErrors,
       logger,
       requestId,
       validator: route ? validators.get(routeKey(route)) : null,
@@ -532,9 +539,11 @@ function sendEmpty(res, status) {
   res.end();
 }
 
-function respondWithError(res, err, { env, logger, requestId, validator, closeConnection }) {
+function respondWithError(res, err, {
+  env, exposeErrors, logger, requestId, validator, closeConnection,
+}) {
   const status = err instanceof HttpError ? err.status : 500;
-  const body = errorBody(err, requestId, env);
+  const body = errorBody(err, requestId, env, exposeErrors);
 
   const responseValidator = validator?.responses.get(String(status));
   if (responseValidator && !responseValidator(body)) {
