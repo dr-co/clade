@@ -2,6 +2,7 @@ import http from "node:http";
 import { randomUUID } from "node:crypto";
 import Ajv from "ajv";
 import { HttpError, errorBody } from "./errors.js";
+import { loadPolicy } from "../policy.js";
 
 const HTTP_METHODS = ["get", "post", "put", "patch", "delete", "options", "head", "trace"];
 
@@ -16,6 +17,7 @@ export function buildApp(config) {
   const plugins = config.plugins ?? [];
   const exposeErrors = config.exposeErrors === true;
   const databases = config.databases;
+  const policy = config.policy ?? loadPolicy(null);
   const maxBodySize = config.maxBodySize ?? 1024 * 1024;
   const requestTimeout = config.requestTimeout ?? 300_000;
   const keepAliveTimeout = config.keepAliveTimeout ?? 5_000;
@@ -43,7 +45,7 @@ export function buildApp(config) {
   assertNoRouteCollisions(routes);
   const validators = buildValidators(routes);
 
-  const ctx = { env, logger, routes, validators, maxBodySize, databases };
+  const ctx = { env, logger, routes, validators, maxBodySize, databases, policy };
 
   const server = http.createServer(
     { requestTimeout, headersTimeout, keepAliveTimeout },
@@ -311,7 +313,7 @@ function assertNeedsSatisfied(plugins) {
 }
 
 async function handleRequest(req, res, ctx) {
-  const { env, exposeErrors, logger, routes, validators, maxBodySize, databases } = ctx;
+  const { env, exposeErrors, logger, routes, validators, maxBodySize, databases, policy } = ctx;
   const requestId = `req-${randomUUID()}`;
   let route = null;
   let bodyConsumed = false;
@@ -381,6 +383,7 @@ async function handleRequest(req, res, ctx) {
       config: route.config,
       db: databases ? (name) => databases.db(route.plugin.name, name) : undefined,
       secrets: route.plugin.secrets ?? {},
+      policy,
     });
 
     const { status, body: resultBody, headers: resultHeaders } = normalizeResult(result);

@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parse } from "yaml";
 import Ajv from "ajv";
@@ -7,6 +7,7 @@ import { buildApp } from "./runtime/index.js";
 import { loadManifest } from "./manifest.js";
 import { loadCluster } from "./cluster.js";
 import { createDatabaseContext } from "./databases.js";
+import { loadPolicy } from "./policy.js";
 import {
   createMigrationFile,
   findMigrationsDatabase,
@@ -18,6 +19,7 @@ import {
 export { buildApp, HttpError, errorBody } from "./runtime/index.js";
 export { loadManifest } from "./manifest.js";
 export { loadCluster } from "./cluster.js";
+export { loadPolicy } from "./policy.js";
 export { createDatabaseContext, joinS3Key } from "./databases.js";
 export { initCluster, createService } from "./scaffold.js";
 export {
@@ -44,6 +46,7 @@ export async function serve(options = {}) {
 
   const clusterConfig = cluster && existsSync(cluster) ? loadCluster(cluster) : null;
   const apiPrefix = clusterConfig?.apiPrefix ?? "/api";
+  const policy = loadPolicy(cluster ? join(dirname(cluster), "roles.yaml") : null);
 
   const plugins = await loadServices(names, servicesDir, apiPrefix);
 
@@ -59,7 +62,7 @@ export async function serve(options = {}) {
     databases = createDatabaseContext({ services: plugins, cluster: clusterConfig, env: processEnv });
   }
 
-  const app = buildApp({ plugins, databases, ...buildOptions });
+  const app = buildApp({ plugins, databases, policy, ...buildOptions });
   await app.listen(port, host);
   return app;
 }
