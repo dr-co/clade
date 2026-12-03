@@ -30,8 +30,8 @@ export function loadManifest(serviceDir) {
   if (RESERVED_TYPES.has(type)) {
     throw new Error(`service "${name}": type "${type}" is ${RESERVED_TYPES.get(type)}`);
   }
-  if (type !== "plugin") {
-    throw new Error(`service "${name}": unknown type ${JSON.stringify(type)} (supported: plugin)`);
+  if (type !== "plugin" && type !== "gateway") {
+    throw new Error(`service "${name}": unknown type ${JSON.stringify(type)} (supported: plugin, gateway)`);
   }
 
   return {

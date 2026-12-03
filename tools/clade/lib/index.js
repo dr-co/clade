@@ -8,6 +8,7 @@ import { loadManifest } from "./manifest.js";
 import { loadCluster } from "./cluster.js";
 import { createDatabaseContext } from "./databases.js";
 import { loadPolicy } from "./policy.js";
+import { buildGateway } from "./gateway.js";
 import {
   createMigrationFile,
   findMigrationsDatabase,
@@ -17,6 +18,7 @@ import {
 } from "./migrations.js";
 
 export { buildApp, HttpError, errorBody } from "./runtime/index.js";
+export { buildGateway } from "./gateway.js";
 export { loadManifest } from "./manifest.js";
 export { loadCluster } from "./cluster.js";
 export { loadPolicy } from "./policy.js";
@@ -48,23 +50,60 @@ export async function serve(options = {}) {
   const apiPrefix = clusterConfig?.apiPrefix ?? "/api";
   const policy = loadPolicy(cluster ? join(dirname(cluster), "roles.yaml") : null);
 
-  const plugins = await loadServices(names, servicesDir, apiPrefix);
+  const services = await loadServices(names, servicesDir, apiPrefix);
 
-  for (const plugin of plugins) {
-    plugin.secrets = resolvePluginSecrets(plugin.name, plugin.secrets, processEnv);
+  for (const service of services) {
+    service.secrets = resolvePluginSecrets(service.name, service.secrets, processEnv);
   }
 
   let databases;
-  if (plugins.some((plugin) => Object.keys(plugin.databases ?? {}).length > 0)) {
+  if (services.some((service) => Object.keys(service.databases ?? {}).length > 0)) {
     if (!clusterConfig) {
       throw new Error("services require databases, but no --cluster file was provided");
     }
-    databases = createDatabaseContext({ services: plugins, cluster: clusterConfig, env: processEnv });
+    databases = createDatabaseContext({ services, cluster: clusterConfig, env: processEnv });
+  }
+
+  const gateways = services.filter((service) => service.type === "gateway");
+  const plugins = services.filter((service) => service.type !== "gateway");
+
+  if (gateways.length > 0) {
+    return await serveWithGateways({ gateways, plugins, databases, policy, apiPrefix, port, host, buildOptions });
   }
 
   const app = buildApp({ plugins, databases, policy, ...buildOptions });
   await app.listen(port, host);
   return app;
+}
+
+async function serveWithGateways({ gateways, plugins, databases, policy, apiPrefix, port, host, buildOptions }) {
+  // Каждый целевой сервис живёт на своём порту; шлюз — на основном порту.
+  const targets = [];
+  let assignedPort = port;
+  for (const plugin of plugins) {
+    const targetPort = port === 0 ? 0 : assignedPort + 1;
+    const app = buildApp({ plugins: [plugin], databases, policy, ...buildOptions });
+    await app.listen(targetPort, host);
+    assignedPort = app.address().port;
+    targets.push({ name: plugin.name, port: app.address().port, app });
+  }
+
+  // Один шлюз на запуск; auth-логика придёт в шаге B, пока — config.auth.
+  const gateway = gateways[0];
+  const gatewayApp = buildGateway({
+    apiPrefix,
+    targets,
+    auth: gateway.config?.auth,
+  });
+  await gatewayApp.listen(port, host);
+
+  return {
+    address: () => gatewayApp.address(),
+    close: async () => {
+      await gatewayApp.close();
+      for (const target of targets) await target.app.close();
+    },
+  };
 }
 
 export async function loadServices(names, servicesDir, apiPrefix = "/api") {
@@ -82,8 +121,25 @@ export async function loadService(serviceDir, name, root, apiPrefix = "/api") {
   }
 
   const manifest = loadManifest(serviceDir);
-  const configSchema = readJsonFile(join(serviceDir, "config.schema.json"), name, "config.schema.json");
+  const configSchemaFile = join(serviceDir, "config.schema.json");
+  const configSchema = existsSync(configSchemaFile)
+    ? readJsonFile(configSchemaFile, name, "config.schema.json")
+    : { type: "object" };
   const config = validateConfig(manifest.config, configSchema, name);
+
+  if (manifest.type === "gateway") {
+    // Шлюз — это прокси, у него нет бизнес-операций: ни openapi.yaml, ни handlers.
+    return {
+      name,
+      type: "gateway",
+      configSchema,
+      config,
+      needs: [],
+      databases: manifest.databases,
+      secrets: manifest.secrets,
+    };
+  }
+
   const spec = readYamlFile(join(serviceDir, "openapi.yaml"), name, "openapi.yaml");
   const handlers = await importHandlers(serviceDir, name);
 
