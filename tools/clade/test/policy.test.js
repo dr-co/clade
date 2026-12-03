@@ -68,6 +68,26 @@ test("валидация: кривое имя пермита", () => {
   assert.throws(() => loadPolicy(writePolicy("roles:\n  admin:\n    BadPermit: true\n")), /permit "BadPermit"/);
 });
 
+test("точки в именах пермитов", () => {
+  const policy = loadPolicy(
+    writePolicy("roles:\n  admin:\n    test.apply: true\n    ticket.card.open: true\n"),
+  );
+  assert.equal(policy.hasPermit("admin", "test.apply"), true);
+  assert.equal(policy.hasPermit("admin", "ticket.card.open"), true);
+
+  for (const bad of ["test..apply", ".test", "test."]) {
+    assert.throws(
+      () => loadPolicy(writePolicy(`roles:\n  admin:\n    ${bad}: true\n`)),
+      /permit/,
+      `ожидали ошибку для имени ${bad}`,
+    );
+  }
+});
+
+test("роли с точками — ошибка (роли плоские)", () => {
+  assert.throws(() => loadPolicy(writePolicy("roles:\n  a.b:\n    x: true\n")), /role "a.b"/);
+});
+
 test("валидация: значение false/null/строка/отрицательное/дробное — ошибка", () => {
   for (const bad of ["false", "null", '"x"', "-1", "1.5"]) {
     assert.throws(

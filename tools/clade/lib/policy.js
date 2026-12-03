@@ -2,7 +2,10 @@ import { readFileSync, existsSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { parse } from "yaml";
 
-const NAME_PATTERN = /^[a-z][a-z0-9_]*$/;
+const ROLE_PATTERN = /^[a-z][a-z0-9_]*$/;
+// Пермиты могут быть с точками-разделителями сегментов (test.apply, ticket.card.open),
+// но каждый сегмент — плоское имя.
+const PERMIT_PATTERN = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$/;
 
 // Загружает roles.yaml рядом с cluster.yaml. Отсутствие файла — не ошибка:
 // возвращается пустая политика (сервисы без прав работают).
@@ -45,7 +48,7 @@ function parseRoles(raw) {
 
   const parsed = {};
   for (const [roleName, permits] of Object.entries(roles)) {
-    if (!NAME_PATTERN.test(roleName)) {
+    if (!ROLE_PATTERN.test(roleName)) {
       throw new Error(`roles.yaml: role "${roleName}" must match [a-z][a-z0-9_]*`);
     }
     if (permits === null || typeof permits !== "object" || Array.isArray(permits)) {
@@ -54,7 +57,7 @@ function parseRoles(raw) {
 
     const parsedPermits = {};
     for (const [permitName, value] of Object.entries(permits)) {
-      if (!NAME_PATTERN.test(permitName)) {
+      if (!PERMIT_PATTERN.test(permitName)) {
         throw new Error(`roles.yaml: permit "${permitName}" must match [a-z][a-z0-9_]*`);
       }
       if (value === true) {
