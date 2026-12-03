@@ -38,7 +38,66 @@ databases:
 - `url_env` names an environment variable; its value is **not** read while the
   manifest is parsed. It is resolved when a connection is opened.
 - Only URLs. There is deliberately no `host` / `port` / `user` decomposition.
-- `type` is `postgresql` only for now.
+- `type` is `postgresql` or `s3`.
+
+## S3 storage — `cluster.yaml`
+
+```yaml
+databases:
+  avatars:
+    type: s3
+    endpoint:
+      url_env: S3_ENDPOINT
+    region:
+      value: ru-central1        # or url_env: S3_REGION
+    bucket: backup
+    directory: "prion/avatars/" # required, must end with "/"
+    credentials:
+      access_key_id: S3_ACCESS_KEY_ID
+      secret_access_key: S3_SECRET_ACCESS_KEY
+```
+
+- `endpoint` and `region` each take exactly one of `value` (literal) or
+  `url_env` (an environment variable name).
+- `directory` **must** end with `/` and is not an S3 prefix: it is the fixed
+  directory every key is placed under, so a service cannot read or write
+  outside it. `clade test` does not rely on it either — it creates buckets by
+  name.
+- `credentials.access_key_id` and `credentials.secret_access_key` name
+  environment variables; their values are resolved at connection time.
+
+A service that uses an S3 database:
+
+```yaml
+databases:
+  avatars:
+    access: write     # write = put/delete, read = get
+```
+
+S3 databases have **no** migrations — declaring `migrations` for an `s3`
+database is a startup error.
+
+## Access to S3 in handlers — `ctx.db(name)`
+
+```js
+export async function upload(ctx) {
+  await ctx.db("avatars").put("u1.jpg", bytes, { contentType: "image/jpeg" });
+}
+
+export async function download(ctx) {
+  const { body, contentType } = await ctx.db("avatars").get("u1.jpg");
+  return { status: 200, body, headers: { "content-type": contentType } };
+}
+```
+
+- `access: write` → `get(key)`, `put(key, body, { contentType, cacheControl })`,
+  `head(key)`, `delete(key)`.
+- `access: read` → `get(key)`, `head(key)`.
+
+`key` is joined onto `directory` as `directory + key`; a key that is absolute
+(starts with `/`) or contains `..` is rejected, so a handler cannot escape the
+directory. `put` is not a pool: it is the `@aws-sdk/client-s3` client used
+directly.
 
 ## Access in handlers — `ctx.db(name)`
 

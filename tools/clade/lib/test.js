@@ -2,9 +2,14 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { stringify } from "yaml";
+import { S3Client, CreateBucketCommand, ListBucketsCommand } from "@aws-sdk/client-s3";
 import { loadCluster } from "./cluster.js";
 import { loadManifest } from "./manifest.js";
 import { findMigrationsDatabase, migrationsDir, resolveMasterUrl, runDbMate } from "./migrations.js";
+
+const S3_TEST_ENDPOINT = "http://127.0.0.1:9000";
+const S3_TEST_USER = "minioadmin";
+const S3_TEST_PASSWORD = "minioadmin";
 
 const BASE_PORT = 55432;
 
@@ -12,6 +17,7 @@ export function generateTestFiles(clusterConfig) {
   const services = {};
   const env = {};
   const nodeNames = [];
+  const s3Buckets = [];
   let port = BASE_PORT;
 
   const addNode = (dbName, role, urlEnv) => {
@@ -35,11 +41,28 @@ export function generateTestFiles(clusterConfig) {
   };
 
   for (const [dbName, db] of Object.entries(clusterConfig.databases ?? {})) {
-    addNode(dbName, "master", db.master.urlEnv);
-    db.replicas.forEach((replica, index) => addNode(dbName, `replica-${index}`, replica.urlEnv));
+    if (db.type === "postgresql") {
+      addNode(dbName, "master", db.master.urlEnv);
+      db.replicas.forEach((replica, index) => addNode(dbName, `replica-${index}`, replica.urlEnv));
+    } else if (db.type === "s3") {
+      s3Buckets.push(db.bucket);
+      if (db.endpoint.kind === "env") env[db.endpoint.env] = S3_TEST_ENDPOINT;
+      if (db.region.kind === "env") env[db.region.env] = "us-east-1";
+      env[db.credentials.accessKeyIdEnv] = S3_TEST_USER;
+      env[db.credentials.secretAccessKeyEnv] = S3_TEST_PASSWORD;
+    }
   }
 
-  return { compose: stringify({ services }), env, nodeNames };
+  // MinIO stopped publishing Docker images, so the test cluster uses S3Mock, a
+  // small S3-compatible server; buckets are created by prepareS3 after startup.
+  if (s3Buckets.length > 0) {
+    services.s3mock = {
+      image: "adobe/s3mock",
+      ports: ["9000:9090"],
+    };
+  }
+
+  return { compose: stringify({ services }), env, nodeNames, hasS3: s3Buckets.length > 0, s3Buckets: [...new Set(s3Buckets)] };
 }
 
 export function testEnvContent(envMap) {
@@ -99,7 +122,7 @@ export async function runTests(options = {}) {
 
   const clusterPath = resolve(cwd, cluster);
   const clusterConfig = loadCluster(clusterPath);
-  const { compose, env, nodeNames } = generateTestFiles(clusterConfig);
+  const { compose, env, nodeNames, hasS3, s3Buckets } = generateTestFiles(clusterConfig);
 
   const composeFile = join(cwd, "compose.test.generated.yaml");
   const envFile = join(cwd, "test.env");
@@ -114,6 +137,9 @@ export async function runTests(options = {}) {
 
     for (const node of nodeNames) {
       await waitForNode(composeFile, node, cwd);
+    }
+    if (hasS3) {
+      await prepareS3(s3Buckets);
     }
 
     for (const name of serviceNames) {
@@ -153,6 +179,29 @@ async function waitForNode(composeFile, node, cwd) {
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
   throw new Error(`postgres node "${node}" did not become ready in time`);
+}
+
+async function prepareS3(buckets) {
+  const client = new S3Client({
+    endpoint: S3_TEST_ENDPOINT,
+    region: "us-east-1",
+    forcePathStyle: true,
+    credentials: { accessKeyId: S3_TEST_USER, secretAccessKey: S3_TEST_PASSWORD },
+  });
+
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    try {
+      await client.send(new ListBucketsCommand({}));
+      break;
+    } catch (err) {
+      if (attempt === 119) throw new Error(`s3mock did not become ready: ${err.message}`);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  }
+
+  for (const bucket of buckets) {
+    await client.send(new CreateBucketCommand({ Bucket: bucket }));
+  }
 }
 
 function collectTestFiles(servicesDir, names) {

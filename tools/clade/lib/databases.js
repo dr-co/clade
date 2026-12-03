@@ -1,4 +1,5 @@
 import pg from "pg";
+import { S3Client, GetObjectCommand, PutObjectCommand, HeadObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 
 const { Pool } = pg;
 
@@ -22,12 +23,16 @@ export function assertSingleWriter(services) {
 export function createDatabaseContext({ services, cluster, env = {} }) {
   assertSingleWriter(services);
 
-  // Fail fast on a missing cluster entry; the URL value itself is resolved
-  // lazily, at connection time, from the env object.
+  // Fail fast on a missing cluster entry; the URL/credentials values themselves
+  // are resolved lazily, at connection time, from the env object.
   for (const service of services) {
     for (const dbName of Object.keys(service.databases ?? {})) {
-      if (!cluster?.databases?.[dbName]) {
+      const topology = cluster?.databases?.[dbName];
+      if (!topology) {
         throw new Error(`service "${service.name}" needs database "${dbName}", but cluster.yaml does not define it`);
+      }
+      if (topology.type === "s3" && service.databases[dbName].migrations) {
+        throw new Error(`service "${service.name}": database "${dbName}" is s3 and cannot have migrations`);
       }
     }
   }
@@ -54,14 +59,18 @@ export function createDatabaseContext({ services, cluster, env = {} }) {
     if (!decl) throw new Error(`service "${serviceName}" has no database "${dbName}"`);
 
     const topology = cluster.databases[dbName];
-    const handle = decl.access === "write" ? writeHandle(dbName, topology) : readHandle(dbName, topology);
+    const handle =
+      topology.type === "s3"
+        ? s3Handle(dbName, topology, env, decl.access)
+        : decl.access === "write"
+          ? writeHandle(dbName, topology)
+          : readHandle(dbName, topology);
     handles.set(key, handle);
     return handle;
   }
 
   function writeHandle(dbName, topology) {
-    // A writer gets the real pg.Pool, so libraries like better-auth can use
-    // pool.query / pool.connect directly.
+    // A writer gets the real pg.Pool, so libraries can use pool.query / pool.connect directly.
     return poolFor(dbName, topology.master.urlEnv);
   }
 
@@ -98,6 +107,79 @@ export function createDatabaseContext({ services, cluster, env = {} }) {
   }
 
   return { db, close };
+}
+
+function resolveValue(spec, env, dbName, field) {
+  if (spec.kind === "value") return spec.value;
+  const value = env[spec.env];
+  if (!value) throw new Error(`database "${dbName}": environment variable ${spec.env} (${field}) is not set`);
+  return value;
+}
+
+export function joinS3Key(directory, key) {
+  if (typeof key !== "string" || key.length === 0) {
+    throw new Error("S3 key must be a non-empty string");
+  }
+  if (key.startsWith("/")) {
+    throw new Error(`S3 key must be relative, not absolute: ${key}`);
+  }
+  if (key.split("/").includes("..")) {
+    throw new Error(`S3 key must not contain "..": ${key}`);
+  }
+  return `${directory}${key}`;
+}
+
+function s3Handle(dbName, topology, env, access) {
+  const client = new S3Client({
+    endpoint: resolveValue(topology.endpoint, env, dbName, "endpoint"),
+    region: resolveValue(topology.region, env, dbName, "region"),
+    forcePathStyle: true,
+    credentials: {
+      accessKeyId: env[topology.credentials.accessKeyIdEnv] ?? "",
+      secretAccessKey: env[topology.credentials.secretAccessKeyEnv] ?? "",
+    },
+  });
+
+  const keyOf = (key) => joinS3Key(topology.directory, key);
+
+  async function get(key) {
+    const out = await client.send(new GetObjectCommand({ Bucket: topology.bucket, Key: keyOf(key) }));
+    const body = Buffer.from(await out.Body.transformToByteArray());
+    return {
+      body,
+      contentType: out.ContentType ?? undefined,
+      cacheControl: out.CacheControl ?? undefined,
+      etag: out.ETag ?? undefined,
+    };
+  }
+
+  async function put(key, body, { contentType, cacheControl } = {}) {
+    await client.send(
+      new PutObjectCommand({
+        Bucket: topology.bucket,
+        Key: keyOf(key),
+        Body: body,
+        ...(contentType !== undefined ? { ContentType: contentType } : {}),
+        ...(cacheControl !== undefined ? { CacheControl: cacheControl } : {}),
+      }),
+    );
+  }
+
+  async function head(key) {
+    const out = await client.send(new HeadObjectCommand({ Bucket: topology.bucket, Key: keyOf(key) }));
+    return {
+      contentType: out.ContentType ?? undefined,
+      contentLength: out.ContentLength ?? undefined,
+      etag: out.ETag ?? undefined,
+    };
+  }
+
+  async function remove(key) {
+    await client.send(new DeleteObjectCommand({ Bucket: topology.bucket, Key: keyOf(key) }));
+  }
+
+  // write = put/delete, read = get. Both also need head/get for serving.
+  return access === "write" ? { get, put, head, delete: remove } : { get, head };
 }
 
 function isConnectionError(err) {

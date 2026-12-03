@@ -18,6 +18,7 @@ import {
 export { buildApp, HttpError, errorBody } from "./runtime/index.js";
 export { loadManifest } from "./manifest.js";
 export { loadCluster } from "./cluster.js";
+export { createDatabaseContext, joinS3Key } from "./databases.js";
 export { initCluster, createService } from "./scaffold.js";
 export {
   runTests,
