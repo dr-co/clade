@@ -63,7 +63,7 @@ test("secret доходит до хендлера", async () => {
     processEnv: { TEST_SECRET: "s3cr3t-value" },
   });
   try {
-    const res = await fetch(`http://127.0.0.1:${app.address().port}/svc/ping`, { method: "POST" });
+    const res = await fetch(`http://127.0.0.1:${app.address().port}/api/svc/ping`, { method: "POST" });
     assert.equal(res.status, 200);
     assert.deepEqual(await res.json(), { secret: "s3cr3t-value" });
   } finally {

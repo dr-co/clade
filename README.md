@@ -82,6 +82,7 @@ databases:
 
 ```yaml
 # cluster.yaml
+apiPrefix: /api            # optional, default /api
 databases:
   users:
     type: postgresql
@@ -90,6 +91,10 @@ databases:
     replicas:
       - url_env: DB_USERS_RO1_URL
 ```
+
+Services are mounted under `${apiPrefix}/${serviceName}` (for example
+`/api/users/...`); the service spec still describes paths without the prefix.
+`/healthz` and `/readyz` stay at the host root.
 
 Handlers get a lazy, pooled connection through `ctx.db(name)`: `write` reaches
 the master and returns the real `pg.Pool`; `read` round-robins across replicas

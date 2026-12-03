@@ -22,7 +22,15 @@ export function loadCluster(path) {
     databases[name] = parseDatabase(name, entry);
   }
 
-  return { databases };
+  return { databases, apiPrefix: parseApiPrefix(raw.apiPrefix) };
+}
+
+function parseApiPrefix(value) {
+  if (value === undefined) return "/api";
+  if (typeof value !== "string" || !value.startsWith("/") || value.endsWith("/")) {
+    throw new Error('apiPrefix must be a string starting with "/" and without a trailing slash');
+  }
+  return value;
 }
 
 function parseDatabase(name, entry) {

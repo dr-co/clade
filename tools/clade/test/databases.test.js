@@ -68,12 +68,28 @@ test("loadCluster: читает master и replicas", () => {
         replicas: [{ urlEnv: "DB_RO1" }, { urlEnv: "DB_RO2" }],
       },
     },
+    apiPrefix: "/api",
   });
 });
 
 test("loadCluster: без master — ошибка", () => {
   const file = writeCluster("databases:\n  users:\n    type: postgresql\n    replicas: []\n");
   assert.throws(() => loadCluster(file), /master.url_env is required/);
+});
+
+test("loadCluster: apiPrefix по умолчанию /api", () => {
+  const file = writeCluster("databases:\n  users:\n    type: postgresql\n    master:\n      url_env: DB_URL\n");
+  assert.equal(loadCluster(file).apiPrefix, "/api");
+});
+
+test("loadCluster: apiPrefix из файла", () => {
+  const file = writeCluster("apiPrefix: /v1\ndatabases: {}\n");
+  assert.equal(loadCluster(file).apiPrefix, "/v1");
+});
+
+test("loadCluster: кривой apiPrefix — ошибка", () => {
+  assert.throws(() => loadCluster(writeCluster("apiPrefix: /api/\ndatabases: {}\n")), /apiPrefix/);
+  assert.throws(() => loadCluster(writeCluster("apiPrefix: api\ndatabases: {}\n")), /apiPrefix/);
 });
 
 test("loadCluster: неподдерживаемый type — ошибка", () => {

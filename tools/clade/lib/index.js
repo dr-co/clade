@@ -42,7 +42,10 @@ export async function serve(options = {}) {
     ...buildOptions
   } = options;
 
-  const plugins = await loadServices(names, servicesDir);
+  const clusterConfig = cluster && existsSync(cluster) ? loadCluster(cluster) : null;
+  const apiPrefix = clusterConfig?.apiPrefix ?? "/api";
+
+  const plugins = await loadServices(names, servicesDir, apiPrefix);
 
   for (const plugin of plugins) {
     plugin.secrets = resolvePluginSecrets(plugin.name, plugin.secrets, processEnv);
@@ -50,10 +53,10 @@ export async function serve(options = {}) {
 
   let databases;
   if (plugins.some((plugin) => Object.keys(plugin.databases ?? {}).length > 0)) {
-    if (!cluster) {
+    if (!clusterConfig) {
       throw new Error("services require databases, but no --cluster file was provided");
     }
-    databases = createDatabaseContext({ services: plugins, cluster: loadCluster(cluster), env: processEnv });
+    databases = createDatabaseContext({ services: plugins, cluster: clusterConfig, env: processEnv });
   }
 
   const app = buildApp({ plugins, databases, ...buildOptions });
@@ -61,16 +64,16 @@ export async function serve(options = {}) {
   return app;
 }
 
-export async function loadServices(names, servicesDir) {
+export async function loadServices(names, servicesDir, apiPrefix = "/api") {
   const root = resolve(servicesDir);
   const plugins = [];
   for (const name of names) {
-    plugins.push(await loadService(join(root, name), name, root));
+    plugins.push(await loadService(join(root, name), name, root, apiPrefix));
   }
   return plugins;
 }
 
-export async function loadService(serviceDir, name, root) {
+export async function loadService(serviceDir, name, root, apiPrefix = "/api") {
   if (!existsSync(serviceDir)) {
     throw new Error(`unknown service "${name}" in ${root}: found ${listServices(root)}`);
   }
@@ -84,7 +87,7 @@ export async function loadService(serviceDir, name, root) {
   return {
     name,
     spec,
-    mount: `/${name}`,
+    mount: `${apiPrefix}/${name}`,
     configSchema,
     config,
     needs: [],

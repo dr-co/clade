@@ -25,6 +25,7 @@ as before.
 ## Where it lives — `cluster.yaml`
 
 ```yaml
+apiPrefix: /api            # optional, default /api
 databases:
   users:
     type: postgresql
@@ -35,6 +36,9 @@ databases:
       - url_env: DB_USERS_RO2_URL
 ```
 
+- `apiPrefix` is the external path every service is mounted under; a service
+  named `users` serves its `/ping` at `/api/users/ping`. It must start with `/`
+  and not end with `/`. The service spec never mentions the prefix.
 - `url_env` names an environment variable; its value is **not** read while the
   manifest is parsed. It is resolved when a connection is opened.
 - Only URLs. There is deliberately no `host` / `port` / `user` decomposition.

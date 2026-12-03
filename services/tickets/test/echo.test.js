@@ -53,19 +53,19 @@ function rawRequest({ port, path, method = "POST", headers = {}, chunks = [] }) 
 }
 
 test("200: имя подставляется из дефолта", async () => {
-  const res = await post(baseUrl, "/tickets/echo", { count: 1 });
+  const res = await post(baseUrl, "/api/tickets/echo", { count: 1 });
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { greeting: "Привет, мир!" });
 });
 
 test("200: имя из тела запроса", async () => {
-  const res = await post(baseUrl, "/tickets/echo", { count: 2, name: "UNera" });
+  const res = await post(baseUrl, "/api/tickets/echo", { count: 2, name: "UNera" });
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { greeting: "Привет, UNera!" });
 });
 
 test("400: нет count", async () => {
-  const res = await post(baseUrl, "/tickets/echo", {});
+  const res = await post(baseUrl, "/api/tickets/echo", {});
   assert.equal(res.status, 400);
   const body = await res.json();
   assert.equal(body.error.code, "VALIDATION_ERROR");
@@ -74,7 +74,7 @@ test("400: нет count", async () => {
 });
 
 test("400: count меньше минимума", async () => {
-  const res = await post(baseUrl, "/tickets/echo", { count: 0 });
+  const res = await post(baseUrl, "/api/tickets/echo", { count: 0 });
   assert.equal(res.status, 400);
   const body = await res.json();
   assert.equal(body.error.code, "VALIDATION_ERROR");
@@ -147,7 +147,7 @@ test("500: ответ хендлера не соответствует спек�
 test("production: ошибка без stack и details", async () => {
   const a = await serve({ names: ["tickets"], servicesDir, port: 0, host: "127.0.0.1", env: "production" });
   try {
-    const res = await post(`http://127.0.0.1:${a.address().port}`, "/tickets/echo", {});
+    const res = await post(`http://127.0.0.1:${a.address().port}`, "/api/tickets/echo", {});
     assert.equal(res.status, 400);
     const body = await res.json();
     assert.equal(body.error.code, "VALIDATION_ERROR");
@@ -161,7 +161,7 @@ test("production: ошибка без stack и details", async () => {
 test("env по умолчанию production (без stack/details)", async () => {
   const a = await serve({ names: ["tickets"], servicesDir, port: 0, host: "127.0.0.1" });
   try {
-    const res = await post(`http://127.0.0.1:${a.address().port}`, "/tickets/echo", {});
+    const res = await post(`http://127.0.0.1:${a.address().port}`, "/api/tickets/echo", {});
     assert.equal(res.status, 400);
     const body = await res.json();
     assert.equal("stack" in body.error, false);
@@ -174,7 +174,7 @@ test("env по умолчанию production (без stack/details)", async () =
 test("413: Content-Length больше лимита", async () => {
   const a = await serve({ names: ["tickets"], servicesDir, port: 0, host: "127.0.0.1", env: "test", maxBodySize: 1024 });
   try {
-    const res = await post(`http://127.0.0.1:${a.address().port}`, "/tickets/echo", {
+    const res = await post(`http://127.0.0.1:${a.address().port}`, "/api/tickets/echo", {
       count: 1,
       padding: "x".repeat(2048),
     });
@@ -191,7 +191,7 @@ test("413: фактический размер больше лимита (chunke
   try {
     const result = await rawRequest({
       port: a.address().port,
-      path: "/tickets/echo",
+      path: "/api/tickets/echo",
       headers: { "content-type": "application/json" },
       chunks: ["x".repeat(16), "x".repeat(16), "x".repeat(16)],
     });
@@ -203,7 +203,7 @@ test("413: фактический размер больше лимита (chunke
 });
 
 test("415: неверный Content-Type", async () => {
-  const res = await fetch(`${baseUrl}/tickets/echo`, {
+  const res = await fetch(`${baseUrl}/api/tickets/echo`, {
     method: "POST",
     headers: { "content-type": "text/plain" },
     body: JSON.stringify({ count: 1 }),
@@ -216,7 +216,7 @@ test("415: неверный Content-Type", async () => {
 test("415: нет Content-Type", async () => {
   const result = await rawRequest({
     port: app.address().port,
-    path: "/tickets/echo",
+    path: "/api/tickets/echo",
     chunks: [JSON.stringify({ count: 1 })],
   });
   assert.equal(result.status, 415);
@@ -473,7 +473,7 @@ test("413: соединение закрывается, не остаётся п
       };
       sock.on("connect", () => {
         sock.write(
-          "POST /tickets/echo HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n" +
+          "POST /api/tickets/echo HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n" +
             "y".repeat(100),
         );
       });
@@ -539,7 +539,7 @@ test("validatePluginConfig не мутирует plugin.config", () => {
 });
 
 test("Content-Type: application/json-patch+json принимается", async () => {
-  const res = await fetch(`${baseUrl}/tickets/echo`, {
+  const res = await fetch(`${baseUrl}/api/tickets/echo`, {
     method: "POST",
     headers: { "content-type": "application/json-patch+json" },
     body: JSON.stringify({ count: 1 }),
