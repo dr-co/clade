@@ -15,10 +15,11 @@ const HOP_BY_HOP = new Set([
   "content-length",
 ]);
 
-// Строит прокси-сервер шлюза. targets — [{ name, port }]. auth — строка токена
-// (или undefined): если задан, Authorization перезаписывается на Bearer <auth>,
-// входящий Authorization всегда удаляется.
-export function buildGateway({ apiPrefix, targets, auth, timeoutMs = UPSTREAM_TIMEOUT_MS }) {
+// Строит прокси-сервер шлюза. targets — [{ name, port }]. authenticate — хук
+// сервиса (src/auth.js): вызывается на каждый проксируемый запрос; его
+// authorization уходит в upstream, cookies — клиенту, reject — ответ без
+// проксирования. Без хука можно задать статический auth (Bearer).
+export function buildGateway({ apiPrefix, targets, auth, authenticate, config = {}, secrets = {}, timeoutMs = UPSTREAM_TIMEOUT_MS }) {
   const routes = new Map(targets.map((target) => [target.name, target.port]));
   const prefix = `${apiPrefix.replace(/\/$/, "")}/`;
 
@@ -41,7 +42,20 @@ export function buildGateway({ apiPrefix, targets, auth, timeoutMs = UPSTREAM_TI
       const serviceName = slash === -1 ? rest : rest.slice(0, slash);
       const targetPort = routes.get(serviceName);
       if (targetPort !== undefined) {
-        proxy(req, res, { targetPort, targetPath: url.pathname + url.search, auth, requestId, timeoutMs });
+        await proxy(req, res, {
+          targetPort,
+          targetPath: url.pathname + url.search,
+          auth,
+          authenticate,
+          config,
+          secrets,
+          routes,
+          apiPrefix,
+          method: req.method,
+          path: url.pathname,
+          requestId,
+          timeoutMs,
+        });
         return;
       }
     }
@@ -66,7 +80,44 @@ export function buildGateway({ apiPrefix, targets, auth, timeoutMs = UPSTREAM_TI
   };
 }
 
-function proxy(req, res, { targetPort, targetPath, auth, requestId, timeoutMs }) {
+async function proxy(req, res, { targetPort, targetPath, auth, authenticate, config, secrets, routes, apiPrefix, method, path, requestId, timeoutMs }) {
+  let outgoingAuth;
+  let responseCookies = [];
+
+  if (authenticate) {
+    let result;
+    try {
+      result = await authenticate({
+        headers: req.headers,
+        cookies: parseCookies(req.headers.cookie),
+        path,
+        method,
+        config,
+        secrets,
+        targets: Object.fromEntries(routes),
+        apiPrefix,
+      });
+    } catch (err) {
+      console.error("[gateway] auth hook failed:", err?.message ?? err);
+      sendJson(res, 500, {
+        error: { code: "INTERNAL", message: "auth hook failed", request_id: requestId },
+      });
+      return;
+    }
+
+    if (result?.reject) {
+      sendJson(res, result.reject.status, {
+        error: { code: result.reject.code, message: result.reject.message, request_id: requestId },
+      });
+      return;
+    }
+
+    outgoingAuth = result?.authorization;
+    responseCookies = result?.cookies ?? [];
+  } else if (auth) {
+    outgoingAuth = `Bearer ${auth}`;
+  }
+
   const headers = {};
   for (const [key, value] of Object.entries(req.headers)) {
     if (value === undefined) continue;
@@ -76,12 +127,17 @@ function proxy(req, res, { targetPort, targetPath, auth, requestId, timeoutMs })
   }
   headers.host = `127.0.0.1:${targetPort}`;
   headers["x-request-id"] = requestId;
-  if (auth) headers.authorization = `Bearer ${auth}`;
+  if (outgoingAuth) headers.authorization = outgoingAuth;
 
   const upstream = http.request(
     { host: "127.0.0.1", port: targetPort, method: req.method, path: targetPath, headers },
     (upstreamRes) => {
-      res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+      const outHeaders = { ...upstreamRes.headers };
+      if (responseCookies.length > 0) {
+        const existing = outHeaders["set-cookie"] ? [].concat(outHeaders["set-cookie"]) : [];
+        outHeaders["set-cookie"] = [...existing, ...responseCookies];
+      }
+      res.writeHead(upstreamRes.statusCode ?? 502, outHeaders);
       upstreamRes.pipe(res);
     },
   );
@@ -98,6 +154,18 @@ function proxy(req, res, { targetPort, targetPath, auth, requestId, timeoutMs })
   });
 
   req.pipe(upstream);
+}
+
+function parseCookies(cookieHeader) {
+  const cookies = {};
+  if (!cookieHeader) return cookies;
+  for (const part of cookieHeader.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    const key = part.slice(0, eq).trim();
+    if (key) cookies[key] = part.slice(eq + 1).trim();
+  }
+  return cookies;
 }
 
 function sendJson(res, status, body) {

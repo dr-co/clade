@@ -57,6 +57,26 @@ export async function echo(ctx) { return { auth: ctx.headers.authorization ?? nu
   );
 }
 
+function makeAuthGatewayService(root) {
+  const dir = join(root, "gateway");
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "service.yaml"), "type: gateway\n");
+  writeFileSync(join(dir, "config.schema.json"), JSON.stringify({ type: "object" }));
+  writeFileSync(
+    join(dir, "src", "auth.js"),
+    `export async function authenticate(ctx) {
+  if (ctx.headers["x-reject"] === "1") {
+    return { reject: { status: 403, code: "FORBIDDEN", message: "nope" } };
+  }
+  return {
+    authorization: "Bearer hook-" + (ctx.headers["x-auth"] ?? "token"),
+    cookies: ["prion_session=hooked; Path=/; HttpOnly"],
+  };
+}
+`,
+  );
+}
+
 before(async () => {
   const root = mkdtempSync(join(tmpdir(), "clade-gw-"));
   makeGatewayService(root, "our-token");
@@ -114,5 +134,44 @@ test("gateway: 502 при мёртвом upstream", async () => {
     assert.equal(body.error.code, "BAD_GATEWAY");
   } finally {
     await gw.close();
+  }
+});
+
+test("gateway: хук authenticate — authorization уходит в upstream, cookies клиенту", async () => {
+  const root = mkdtempSync(join(tmpdir(), "clade-gwauth-"));
+  makeAuthGatewayService(root);
+  makeEchoService(root);
+
+  const a = await serve({ names: ["gateway", "echo"], servicesDir: root, port: 0, host: "127.0.0.1", env: "test" });
+  try {
+    const res = await fetch(`http://127.0.0.1:${a.address().port}/api/echo/echo`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-auth": "foo" },
+      body: JSON.stringify({ n: 1 }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.auth, "Bearer hook-foo", "хук должен перезаписать Authorization");
+    assert.ok(res.headers.getSetCookie().some((c) => c.startsWith("prion_session=hooked")));
+  } finally {
+    await a.close();
+  }
+});
+
+test("gateway: хук reject — 403 и без проксирования", async () => {
+  const root = mkdtempSync(join(tmpdir(), "clade-gwreject-"));
+  makeAuthGatewayService(root);
+  makeEchoService(root);
+
+  const a = await serve({ names: ["gateway", "echo"], servicesDir: root, port: 0, host: "127.0.0.1", env: "test" });
+  try {
+    const res = await fetch(`http://127.0.0.1:${a.address().port}/api/echo/ping`, {
+      headers: { "x-reject": "1" },
+    });
+    assert.equal(res.status, 403);
+    const body = await res.json();
+    assert.equal(body.error.code, "FORBIDDEN");
+  } finally {
+    await a.close();
   }
 });

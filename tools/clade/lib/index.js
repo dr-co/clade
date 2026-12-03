@@ -94,6 +94,9 @@ async function serveWithGateways({ gateways, plugins, databases, policy, apiPref
     apiPrefix,
     targets,
     auth: gateway.config?.auth,
+    authenticate: gateway.authenticate,
+    config: gateway.config,
+    secrets: gateway.secrets,
   });
   await gatewayApp.listen(port, host);
 
@@ -129,6 +132,9 @@ export async function loadService(serviceDir, name, root, apiPrefix = "/api") {
 
   if (manifest.type === "gateway") {
     // Шлюз — это прокси, у него нет бизнес-операций: ни openapi.yaml, ни handlers.
+    // Необязательный src/auth.js даёт хук аутентификации.
+    const authFile = join(serviceDir, "src", "auth.js");
+    const authModule = existsSync(authFile) ? await import(pathToFileURL(authFile).href) : {};
     return {
       name,
       type: "gateway",
@@ -137,6 +143,7 @@ export async function loadService(serviceDir, name, root, apiPrefix = "/api") {
       needs: [],
       databases: manifest.databases,
       secrets: manifest.secrets,
+      authenticate: typeof authModule.authenticate === "function" ? authModule.authenticate : undefined,
     };
   }
 
